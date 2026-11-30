@@ -1,7 +1,7 @@
 //! A publisher and a viewer connect over 127.0.0.1, with every signal passing
 //! through the same JSON the TeamSpeak relay would carry.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 use ts6_stream::{shape, Publisher, Signal, Viewer, MAX_LEVEL};
@@ -31,8 +31,24 @@ async fn drain(from: &mut Receiver<Signal>) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn viewer_receives_published_video_over_loopback() {
-    let mut publisher = Publisher::new(LOCALHOST).await.expect("publisher");
-    let mut viewer = Viewer::new(LOCALHOST).await.expect("viewer");
+    streams_between_peers_bound_to(LOCALHOST).await;
+}
+
+/// The same over IPv6 only: no IPv4 candidate exists, so the picture can only
+/// arrive over IPv6 (the path the official client takes behind carrier NAT).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_receives_published_video_over_ipv6() {
+    let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if std::net::UdpSocket::bind((v6, 0)).is_err() {
+        eprintln!("no IPv6 on this machine; skipped");
+        return;
+    }
+    streams_between_peers_bound_to(v6).await;
+}
+
+async fn streams_between_peers_bound_to(bind: IpAddr) {
+    let mut publisher = Publisher::new(bind).await.expect("publisher");
+    let mut viewer = Viewer::new(bind).await.expect("viewer");
 
     let offer = publisher.offer().await.expect("offer");
     let answer = viewer.accept_offer(&offer).await.expect("answer");

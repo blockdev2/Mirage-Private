@@ -57,9 +57,11 @@ fn play(path: &std::path::Path) -> std::process::Child {
 fn listen() -> f32 {
     let started = Instant::now();
     let mut peak = 0.0f32;
-    let mut frame = [0.0f32; 960];
+    let mut frame = [0.0f32; 1920];
     while started.elapsed() < Duration::from_secs(4) {
-        system_audio().take(&mut frame);
+        if !system_audio().take_frame(&mut frame) {
+            frame.fill(0.0);
+        }
         peak = peak.max(frame.iter().fold(0.0, |m, s| m.max(s.abs())));
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -183,9 +185,11 @@ fn including_the_player_hears_the_tone() {
     let capture = Loopback::start_only(player.id()).expect("include mode starts");
     let started = Instant::now();
     let mut peak = 0.0f32;
-    let mut frame = [0.0f32; 960];
+    let mut frame = [0.0f32; 1920];
     while started.elapsed() < Duration::from_secs(4) {
-        system_audio().take(&mut frame);
+        if !system_audio().take_frame(&mut frame) {
+            frame.fill(0.0);
+        }
         peak = peak.max(frame.iter().fold(0.0, |m, s| m.max(s.abs())));
         std::thread::sleep(Duration::from_millis(20));
     }

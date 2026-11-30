@@ -10,6 +10,12 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize) / 50;
 /// Maximum size of an Opus frame (RFC 6716).
 pub const MAX_OPUS_FRAME: usize = 1275;
+/// Largest Opus frame one TeamSpeak voice packet carries. A packet is at most
+/// 500 bytes; the server's header and voice header (id, sender, codec) take 16.
+/// Bigger frames never reach listeners, which is what made voice above about
+/// 128 kbit/s cut out: VBR peaks crossed this line. Capping each frame here
+/// also caps the useful voice bitrate at about 190 kbit/s.
+pub const VOICE_MAX_PAYLOAD: usize = 480;
 
 /// Encodes PCM f32 frames into Opus packets.
 pub struct VoiceEncoder {
@@ -49,12 +55,58 @@ impl VoiceEncoder {
     }
 
     /// Encode exactly one frame. `samples.len()` should be [`FRAME_SAMPLES`];
-    /// returns the encoded packet bytes.
+    /// returns the encoded packet bytes, never more than [`VOICE_MAX_PAYLOAD`].
     pub fn encode(&mut self, samples: &[f32]) -> Result<&[u8]> {
+        // libopus fits the frame into the room it is given.
         let len = self
             .encoder
-            .encode_float(samples, &mut self.buf[..])
+            .encode_float(samples, &mut self.buf[..VOICE_MAX_PAYLOAD])
             .context("encoding opus frame")?;
+        Ok(&self.buf[..len])
+    }
+}
+
+/// Stereo music Opus for the sound of a screen share, sent on the stream's
+/// own WebRTC audio track (as the official client does), not in the voice.
+pub struct SoundEncoder {
+    encoder: Encoder,
+    buf: [u8; MAX_OPUS_FRAME],
+}
+
+impl SoundEncoder {
+    /// Interleaved stereo samples in one 20 ms frame.
+    pub const FRAME: usize = FRAME_SAMPLES * 2;
+
+    pub fn new(bitrate_bps: i32) -> Result<Self> {
+        let mut encoder = Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+            .context("creating the stream sound encoder")?;
+        encoder
+            .set_bitrate(audiopus::Bitrate::BitsPerSecond(bitrate_bps))
+            .context("setting the stream sound bitrate")?;
+        encoder
+            .set_signal(audiopus::Signal::Music)
+            .context("setting the stream sound signal")?;
+        encoder
+            .set_complexity(10)
+            .context("setting the stream sound complexity")?;
+        Ok(Self {
+            encoder,
+            buf: [0; MAX_OPUS_FRAME],
+        })
+    }
+
+    pub fn set_bitrate(&mut self, bitrate_bps: i32) -> Result<()> {
+        self.encoder
+            .set_bitrate(audiopus::Bitrate::BitsPerSecond(bitrate_bps))
+            .context("setting the stream sound bitrate")
+    }
+
+    /// One frame of [`Self::FRAME`] interleaved samples.
+    pub fn encode(&mut self, interleaved: &[f32]) -> Result<&[u8]> {
+        let len = self
+            .encoder
+            .encode_float(interleaved, &mut self.buf[..])
+            .context("encoding stream sound")?;
         Ok(&self.buf[..len])
     }
 }
@@ -161,6 +213,59 @@ mod tests {
         // A 0.5 amplitude sine has RMS ~0.354; Opus at 64k keeps it well above 0.2.
         assert!(rms > 0.2, "decoded RMS too low: {rms}");
         assert!(rms < 0.6, "decoded RMS unexpectedly high: {rms}");
+    }
+
+    /// Even at Opus's top bitrate and on loud noise, every voice frame fits a
+    /// TeamSpeak voice packet.
+    #[test]
+    fn voice_frames_always_fit_a_teamspeak_packet() {
+        let mut encoder = VoiceEncoder::new(510_000).expect("encoder");
+        let mut seed = 1u32;
+        let mut largest = 0;
+        for _ in 0..50 {
+            let frame: Vec<f32> = (0..FRAME_SAMPLES)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 * 1.8 - 0.9
+                })
+                .collect();
+            largest = largest.max(encoder.encode(&frame).expect("encode").len());
+        }
+        assert!(largest <= VOICE_MAX_PAYLOAD, "{largest} bytes");
+        assert!(
+            largest > 300,
+            "the cap should be reached on noise, got {largest}"
+        );
+    }
+
+    #[test]
+    fn stream_sound_is_stereo_and_round_trips() {
+        let mut encoder = SoundEncoder::new(128_000).expect("encoder");
+        let mut decoder = Decoder::new(SampleRate::Hz48000, Channels::Stereo).unwrap();
+        // Left a tone, right silent: the channels must stay apart.
+        let mut left = 0.0f64;
+        let mut right = 0.0f64;
+        for i in 0..20 {
+            let frame: Vec<f32> = (0..FRAME_SAMPLES)
+                .flat_map(|n| {
+                    let t = (i * FRAME_SAMPLES + n) as f32 / SAMPLE_RATE as f32;
+                    [0.5 * (std::f32::consts::TAU * 440.0 * t).sin(), 0.0]
+                })
+                .collect();
+            let packet = encoder.encode(&frame).unwrap().to_vec();
+            let mut out = vec![0.0f32; SoundEncoder::FRAME];
+            let packet = audiopus::packet::Packet::try_from(&packet[..]).unwrap();
+            let signals = audiopus::MutSignals::try_from(&mut out[..]).unwrap();
+            let n = decoder.decode_float(Some(packet), signals, false).unwrap();
+            assert_eq!(n, FRAME_SAMPLES);
+            if i > 2 {
+                for pair in out.as_chunks::<2>().0 {
+                    left += f64::from(pair[0] * pair[0]);
+                    right += f64::from(pair[1] * pair[1]);
+                }
+            }
+        }
+        assert!(left > right * 100.0, "left {left} right {right}");
     }
 
     /// Packet-loss concealment must keep the stream alive with the right frame

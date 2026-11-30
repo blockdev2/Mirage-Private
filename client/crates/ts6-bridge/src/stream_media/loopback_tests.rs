@@ -255,6 +255,272 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
     drop(worker);
 }
 
+/// Mirage to Mirage: our share worker (picture plus the computer's sound)
+/// watched by our own viewer on loopback. The sound must arrive on the
+/// stream's audio track and play, with no microphone or voice involved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mirage_share_carries_its_sound_on_the_stream() {
+    use crate::share_media::{Pumped, ShareCommand, ShareEvent, ShareWorker, Source, SOUND_KBPS};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use ts6_capture::{CaptureSource, EncodedUnit, Quality};
+
+    let _turn = SERIAL.lock().await;
+    let units = encode_fixture(640, 360, [80, 180, 20], 60);
+    ts6_audio::stream_audio::stream_audio().clear();
+
+    // The capture is a channel this test feeds with the encoded clip.
+    let (units_tx, units_rx) = tokio::sync::mpsc::channel(8);
+    let mut source = Some(Source {
+        units: units_rx,
+        keyframe: Arc::new(AtomicBool::new(false)),
+        quality: Default::default(),
+        guard: None,
+    });
+    let (share_tx, mut share_events) = tokio::sync::mpsc::channel(256);
+    let sharer = ShareWorker::spawn_with(
+        share_tx,
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        Box::new(move |_, _| {
+            source
+                .take()
+                .ok_or(crate::share_media::ShareFailure::Capture)
+        }),
+    )
+    .unwrap();
+    SOUND_KBPS.store(128, Ordering::Relaxed);
+    let queue = ts6_audio::system_audio::system_audio();
+    queue.set_on(true);
+    let tone = tokio::spawn(async move {
+        let mut phase = 0.0f32;
+        loop {
+            let pcm: Vec<f32> = (0..960)
+                .flat_map(|_| {
+                    phase += 440.0 * std::f32::consts::TAU / 48_000.0;
+                    let v = phase.sin() * 0.5;
+                    [v, v]
+                })
+                .collect();
+            ts6_audio::system_audio::system_audio().push(&pcm);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let feeder = tokio::spawn(async move {
+        let mut time = 0i64;
+        for (index, data) in units.into_iter().enumerate().cycle() {
+            let unit = EncodedUnit {
+                data,
+                keyframe: index == 0,
+                time_100ns: time,
+            };
+            time += 500_000;
+            if units_tx.send(Pumped::Unit(unit)).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    assert!(sharer
+        .send(ShareCommand::Start {
+            source: CaptureSource::Monitor(None),
+            quality: Quality::default(),
+        })
+        .is_ok());
+    assert!(matches!(
+        share_events.recv().await,
+        Some(ShareEvent::CaptureReady)
+    ));
+    assert!(sharer.send(ShareCommand::AddViewer { viewer: 9 }).is_ok());
+
+    let (view_tx, mut view_events) = tokio::sync::mpsc::channel(64);
+    let viewer = StreamWorker::spawn(view_tx).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
+    let mut playing = false;
+    let mut heard = false;
+    while !(playing && heard) {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => panic!("playing={playing} heard={heard}"),
+            Some(event) = share_events.recv() => match event {
+                ShareEvent::Offer { sdp, .. } => {
+                    assert!(sdp.contains("m=audio"), "the offer carries the sound section");
+                    assert!(viewer.send(WorkerCommand::Offer { stream: "s".into(), sdp }).is_ok());
+                }
+                ShareEvent::LocalIce { json, .. } => {
+                    assert!(viewer.send(WorkerCommand::RemoteIce { stream: "s".into(), json }).is_ok());
+                }
+                ShareEvent::ViewerConnected { .. } => {}
+                other => panic!("unexpected {other:?}"),
+            },
+            Some(event) = view_events.recv() => match event {
+                WorkerEvent::Answer { sdp, .. } => {
+                    let json = ts6_stream::Signal::Answer(sdp).to_json();
+                    assert!(sharer.send(ShareCommand::Signal { viewer: 9, json }).is_ok());
+                }
+                WorkerEvent::LocalIce { json, .. } => {
+                    assert!(sharer.send(ShareCommand::Signal { viewer: 9, json }).is_ok());
+                }
+                WorkerEvent::Playing { .. } => playing = true,
+                WorkerEvent::Failed { reason, .. } => panic!("viewer failed: {reason:?}"),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                let mut mix = [0.0f32; 480];
+                ts6_audio::stream_audio::stream_audio().mix_into(&mut mix);
+                heard |= mix.iter().any(|s| s.abs() > 0.05);
+            }
+        }
+    }
+    assert!(frames().latest(0).is_some(), "the picture arrived too");
+
+    tone.abort();
+    feeder.abort();
+    queue.set_on(false);
+    SOUND_KBPS.store(0, Ordering::Relaxed);
+    assert!(viewer.send(WorkerCommand::Close).is_ok());
+    drop(sharer);
+    drop(viewer);
+}
+
+/// This machine's address toward the network (no packet is sent).
+fn lan_ipv4() -> std::net::IpAddr {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    probe.connect("192.0.2.1:9").unwrap();
+    probe.local_addr().unwrap().ip()
+}
+
+/// Forwards UDP between a publisher and our viewer, dropping `loss` of the
+/// media packets toward the viewer once `armed` is set (the handshake passes
+/// untouched). Returns the address the publisher should send to.
+async fn lossy_proxy(
+    viewer: std::net::SocketAddr,
+    loss: f64,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    // On the viewer's own interface: our viewer answers on its real addresses.
+    let socket = Arc::new(tokio::net::UdpSocket::bind((viewer.ip(), 0)).await.unwrap());
+    let local = socket.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut publisher: Option<std::net::SocketAddr> = None;
+        let mut buf = vec![0u8; 2048];
+        let mut seed = 0x2545_f491_u64;
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            if from == viewer {
+                if let Some(to) = publisher {
+                    let _ = socket.send_to(&buf[..n], to).await;
+                }
+                continue;
+            }
+            publisher = Some(from);
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let roll = (seed % 10_000) as f64 / 10_000.0;
+            // RTP media (version 2, large) is what a congested path loses.
+            // Video RTP (H.264 payload types), whatever its size.
+            let media = n > 12 && buf[0] >> 6 == 2 && matches!(buf[1] & 0x7f, 102 | 125);
+            if media && armed.load(Ordering::Relaxed) && roll < loss {
+                dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let _ = socket.send_to(&buf[..n], viewer).await;
+        }
+    });
+    local
+}
+
+/// A lossy path (20% of the video packets lost on the way to us): retransmission
+/// must recover the losses, the picture must keep decoding at its frame rate,
+/// and we must not keep asking the sender for keyframes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_picture_survives_packet_loss() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let _turn = SERIAL.lock().await;
+    let units = encode_fixture(1280, 720, [80, 180, 20], 90);
+    let publisher = ts6_stream::Publisher::new(lan_ipv4()).await.unwrap();
+    let offer = publisher.offer().await.unwrap();
+    let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
+    let worker = StreamWorker::spawn(event_tx).unwrap();
+    assert!(worker
+        .send(WorkerCommand::Offer {
+            stream: "s".into(),
+            sdp: offer,
+        })
+        .is_ok());
+    let armed = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicU64::new(0));
+    let mut proxied = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut playing = false;
+    // Connect: only one viewer candidate goes to the publisher, rewritten to
+    // the proxy; the publisher's own candidates are withheld so every packet
+    // takes the lossy path.
+    while !playing {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => panic!("never played (proxied={proxied}, publisher connected={})", publisher.is_connected()),
+            Some(event) = events.recv() => match event {
+                WorkerEvent::Answer { sdp, .. } => {
+                    publisher.apply(ts6_stream::Signal::Answer(sdp)).await.unwrap();
+                }
+                WorkerEvent::LocalIce { json, .. } => {
+                    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    let candidate = value["args"]["sdp"].as_str().unwrap().to_owned();
+                    let fields: Vec<&str> = candidate.split_whitespace().collect();
+                    let is_v4_host = candidate.contains(" typ host") && fields[4].parse::<std::net::IpAddr>().ok() == Some(lan_ipv4());
+                    if proxied || !is_v4_host {
+                        continue;
+                    }
+                    proxied = true;
+                    let viewer_at = std::net::SocketAddr::new(fields[4].parse().unwrap(), fields[5].parse().unwrap());
+                    let via = lossy_proxy(viewer_at, 0.2, Arc::clone(&armed), Arc::clone(&lost)).await;
+                    let rewritten = candidate
+                        .replacen(fields[4], &via.ip().to_string(), 1)
+                        .replacen(&format!(" {} typ", fields[5]), &format!(" {} typ", via.port()), 1);
+                    publisher
+                        .apply(ts6_stream::Signal::IceCandidate {
+                            sdp: rewritten,
+                            mid: value["args"]["mid"].as_str().map(str::to_owned),
+                            m_line: value["args"]["mLine"].as_u64().map(|m| m as u16),
+                        })
+                        .await
+                        .unwrap();
+                }
+                WorkerEvent::Playing { .. } => playing = true,
+                WorkerEvent::Failed { reason, .. } => panic!("viewer failed: {reason:?}"),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(33)) => {
+                if publisher.is_connected() {
+                    for unit in units.iter().take(1) {
+                        let _ = publisher.send_sample(unit.clone(), Duration::from_millis(33)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6 s of 30 fps video over the lossy path.
+    armed.store(true, Ordering::Relaxed);
+    let (start_seq, _) = frames().latest(0).unwrap();
+    for unit in units.iter().cycle().skip(1).take(180) {
+        let _ = publisher
+            .send_sample(unit.clone(), Duration::from_millis(33))
+            .await;
+        tokio::time::sleep(Duration::from_millis(33)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let (end_seq, _) = frames().latest(0).unwrap();
+    let decoded = end_seq - start_seq;
+    let lost = lost.load(Ordering::Relaxed);
+    println!("lost {lost} video packets on the way, decoded {decoded} of 180 frames");
+    assert!(lost > 20, "the proxy should have lost packets, lost {lost}");
+    assert!(
+        decoded >= 150,
+        "only {decoded} of 180 frames decoded with 20% loss"
+    );
+    assert!(worker.send(WorkerCommand::Close).is_ok());
+    publisher.close().await;
+    drop(worker);
+}
+
 #[tokio::test]
 async fn refuses_offer_without_h264() {
     let _turn = SERIAL.lock().await;

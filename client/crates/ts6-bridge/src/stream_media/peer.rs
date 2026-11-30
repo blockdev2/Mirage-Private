@@ -89,14 +89,17 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                     if let Some(current) = active.as_mut().filter(|a| a.stream == stream) {
                         if current.remote_candidates < MAX_REMOTE_CANDIDATES {
                             current.remote_candidates += 1;
-                            // Counts only: candidates hold addresses, never logged.
-                            let applied = match parse_candidate(&json) {
+                            // Kind and transport only: candidates hold addresses, never logged.
+                            let parsed = parse_candidate(&json);
+                            let shape = parsed.as_ref().map(|init| candidate_shape(&init.candidate));
+                            let applied = match parsed {
                                 Some(init) => current.peer.add_ice_candidate(init).await.is_ok(),
                                 None => false,
                             };
-                            tracing::debug!(
+                            tracing::info!(
                                 applied,
                                 count = current.remote_candidates,
+                                shape = shape.as_deref().unwrap_or("unparsed"),
                                 "stream viewer: remote candidate"
                             );
                         }
@@ -187,6 +190,29 @@ fn parse_candidate(json: &str) -> Option<RTCIceCandidateInit> {
     })
 }
 
+/// "udp host ipv4", "udp srflx ipv6", "udp host mdns": what a candidate is,
+/// without its address, for the log.
+fn candidate_shape(candidate: &str) -> String {
+    let fields: Vec<&str> = candidate.split_whitespace().collect();
+    let protocol = fields.get(2).copied().unwrap_or("?").to_ascii_lowercase();
+    let address = fields.get(4).copied().unwrap_or("");
+    let family = if address.ends_with(".local") {
+        "mdns"
+    } else if address.contains(':') {
+        "ipv6"
+    } else if address.parse::<std::net::Ipv4Addr>().is_ok() {
+        "ipv4"
+    } else {
+        "other"
+    };
+    let kind = candidate
+        .split(" typ ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or("?");
+    format!("{protocol} {kind} {family}")
+}
+
 fn local_candidate_json(init: &RTCIceCandidateInit) -> String {
     let mid = ts6_stream::candidate_mid(init.sdp_mid.clone(), init.sdp_mline_index);
     serde_json::json!({"cmd": "iceCandidate", "args": {
@@ -273,7 +299,7 @@ async fn start(
         .with_interceptor_registry(registry)
         .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
         .with_runtime(runtime)
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .with_udp_addrs(ts6_stream::udp_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
         .build()
         .await
         .map_err(|_| FailReason::Network)?;
@@ -297,7 +323,14 @@ async fn start(
             return Err(FailReason::Unsupported);
         }
     };
-    tracing::info!("stream viewer: offer accepted, answer sent");
+    // Inline candidates in the offer, by kind; trickled ones are logged as they come.
+    let inline: Vec<String> = sdp
+        .lines()
+        .filter_map(|line| line.strip_prefix("a="))
+        .filter(|line| line.starts_with("candidate:"))
+        .map(candidate_shape)
+        .collect();
+    tracing::info!(inline = ?inline, "stream viewer: offer accepted, answer sent");
     let _ = events.try_send(WorkerEvent::Answer {
         stream: stream.to_owned(),
         sdp: answer,
@@ -580,6 +613,27 @@ async fn play_audio(track: Arc<dyn TrackRemote>) {
         }
     }
     sink.clear();
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::candidate_shape;
+
+    #[test]
+    fn shapes_name_the_kind_never_the_address() {
+        let host =
+            candidate_shape("candidate:1 1 udp 2122260223 192.0.2.7 50000 typ host generation 0");
+        assert_eq!(host, "udp host ipv4");
+        assert!(!host.contains("192.0.2.7"));
+        assert_eq!(
+            candidate_shape("candidate:2 1 UDP 1 a1b2c3.local 50000 typ host"),
+            "udp host mdns"
+        );
+        assert_eq!(
+            candidate_shape("candidate:3 1 udp 1 2001:db8::1 50000 typ srflx raddr :: rport 0"),
+            "udp srflx ipv6"
+        );
+    }
 }
 
 #[cfg(test)]

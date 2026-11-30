@@ -231,11 +231,11 @@ fn open(
     Ok((client, capture, event))
 }
 
-/// Moves packets into the shared queue as mono until `stop` is set.
+/// Moves packets into the shared queue, still stereo, until `stop` is set.
 fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, stop: &AtomicBool) {
     let _ = client;
     let sink = system_audio();
-    let mut mono: Vec<f32> = Vec::with_capacity(2_048);
+    let mut stereo: Vec<f32> = Vec::with_capacity(4_096);
     while !stop.load(Ordering::Relaxed) {
         // SAFETY: waiting on our own event handle.
         let waited = unsafe { WaitForSingleObject(event, 100) };
@@ -256,27 +256,18 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
                 {
                     break;
                 }
-                mono.clear();
+                stereo.clear();
+                let count = frames as usize * usize::from(CHANNELS);
                 if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
-                    mono.resize(frames as usize, 0.0);
+                    stereo.resize(count, 0.0);
                 } else {
-                    let samples = std::slice::from_raw_parts(
-                        data.cast::<f32>(),
-                        frames as usize * usize::from(CHANNELS),
-                    );
-                    mono.extend(
-                        samples
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|pair| (pair[0] + pair[1]) * 0.5),
-                    );
+                    stereo.extend_from_slice(std::slice::from_raw_parts(data.cast::<f32>(), count));
                 }
                 let _ = capture.ReleaseBuffer(frames);
                 true
             };
             if more {
-                sink.push(&mono);
+                sink.push(&stereo);
             }
         }
     }

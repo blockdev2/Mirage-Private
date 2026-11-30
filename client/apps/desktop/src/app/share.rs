@@ -451,12 +451,11 @@ fn option_row<T: Copy + PartialEq>(
 }
 
 /// The "Personalizado" settings: resolution, frame rate, bitrate and the
-/// voice/sound bitrate. Returns (video changed, sound changed).
+/// shared sound's bitrate. Returns (picture changed, sound changed).
 fn custom_rows(
     ui: &mut egui::Ui,
     t: &Strings,
     custom: &mut crate::store::CustomShare,
-    audio_kbps: &mut u32,
 ) -> (bool, bool) {
     use crate::store::{SHARE_FPS, SHARE_HEIGHTS, SHARE_KBPS_MAX, SHARE_KBPS_MIN, SHARE_KBPS_STEP};
     let heights: Vec<(u32, String)> = SHARE_HEIGHTS
@@ -498,12 +497,17 @@ fn custom_rows(
             video = true;
         }
     });
-    let audio_options: Vec<(u32, String)> = [64u32, 96, 128, 192, 256, 320]
+    let audio_options: Vec<(u32, String)> = crate::store::SHARE_SOUND_KBPS
         .iter()
         .map(|&k| (k, k.to_string()))
         .collect();
     row_divider(ui);
-    let audio = option_row(ui, t.share_custom_audio, &audio_options, audio_kbps);
+    let audio = option_row(
+        ui,
+        t.share_custom_audio,
+        &audio_options,
+        &mut custom.sound_kbps,
+    );
     (video, audio)
 }
 
@@ -675,6 +679,7 @@ impl App {
             custom: (self.share_quality == CUSTOM_QUALITY).then_some(self.share_custom),
             border: !self.store.data.share_hide_border,
             audio: self.share_audio,
+            sound_kbps: self.share_sound_kbps(),
         });
     }
 
@@ -726,11 +731,21 @@ impl App {
                 if let Some(quality) = QUALITIES.get(self.share_quality) {
                     let custom =
                         (self.share_quality == CUSTOM_QUALITY).then_some(self.share_custom);
-                    self.send(Command::ShareQuality { quality, custom });
+                    let sound_kbps = self.share_sound_kbps();
+                    self.send(Command::ShareQuality {
+                        quality,
+                        custom,
+                        sound_kbps,
+                    });
                 }
             }
             None => {}
         }
+    }
+
+    /// The shared sound's bitrate: the custom choice, or the bridge default.
+    fn share_sound_kbps(&self) -> Option<u32> {
+        (self.share_quality == CUSTOM_QUALITY).then_some(self.share_custom.sound_kbps)
     }
 
     fn live_panel(&mut self, ui: &mut egui::Ui, state: Sharing) -> Option<LiveAction> {
@@ -817,17 +832,9 @@ impl App {
         if self.share_quality == CUSTOM_QUALITY {
             ui.add_space(10.0);
             ui.spacing_mut().item_spacing.y = 8.0;
-            let (video, audio) = custom_rows(
-                ui,
-                t,
-                &mut self.share_custom,
-                &mut self.store.data.audio.bitrate_kbps,
-            );
-            if video {
+            let (video, audio) = custom_rows(ui, t, &mut self.share_custom);
+            if video || audio {
                 action = Some(LiveAction::Quality);
-            }
-            if audio {
-                self.apply_audio();
             }
         }
 
@@ -858,7 +865,6 @@ impl App {
         picker.previews.refresh(ctx, sources);
         let mut close = false;
         let mut start = None;
-        let mut audio_changed = false;
         let modal = egui::Modal::new(egui::Id::unique("share-picker"))
             .frame(
                 theme::card()
@@ -956,13 +962,7 @@ impl App {
                 }
                 if self.share_quality == CUSTOM_QUALITY {
                     ui.add_space(10.0);
-                    let (_, audio) = custom_rows(
-                        ui,
-                        t,
-                        &mut self.share_custom,
-                        &mut self.store.data.audio.bitrate_kbps,
-                    );
-                    audio_changed |= audio;
+                    custom_rows(ui, t, &mut self.share_custom);
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
@@ -1002,9 +1002,6 @@ impl App {
             });
         if modal.should_close() {
             close = true;
-        }
-        if audio_changed {
-            self.apply_audio();
         }
         if let Some(source) = start {
             if let Some(picker) = self.share_picker.take() {

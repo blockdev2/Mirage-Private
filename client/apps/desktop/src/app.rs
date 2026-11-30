@@ -840,9 +840,6 @@ impl App {
             vad_threshold: audio.threshold_db,
             noise_suppression: audio.noise.level(),
             monitor: audio.monitor,
-            bitrate_kbps: audio
-                .bitrate_kbps
-                .clamp(crate::store::VOICE_KBPS_MIN, crate::store::VOICE_KBPS_MAX),
         });
         self.store.save();
     }
