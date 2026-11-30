@@ -312,7 +312,6 @@ pub enum Command {
         vad_threshold: f32,
         noise_suppression: u8,
         monitor: bool,
-        bitrate_kbps: u32,
     },
     Devices,
     Refresh,
@@ -341,6 +340,8 @@ pub enum Command {
         quality: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         custom: Option<crate::store::CustomShare>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sound_kbps: Option<u32>,
     },
     ShareStart {
         monitor: Option<usize>,
@@ -353,9 +354,12 @@ pub enum Command {
         custom: Option<crate::store::CustomShare>,
         /// Show Windows' yellow border around what is shared.
         border: bool,
-        /// Send the computer's sound in our voice.
+        /// Send the computer's sound on the stream's own audio track.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         audio: bool,
+        /// Its bitrate in kbit/s; absent is the bridge default.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sound_kbps: Option<u32>,
     },
     ShareStop,
 }
@@ -448,7 +452,8 @@ mod tests {
                 quality: None,
                 custom: None,
                 border: true,
-                audio: false
+                audio: false,
+                sound_kbps: None
             })
             .unwrap(),
             serde_json::json!({"op": "share_start", "monitor": 1, "border": true})
@@ -460,10 +465,11 @@ mod tests {
                 quality: Some("high"),
                 custom: None,
                 border: true,
-                audio: true
+                audio: true,
+                sound_kbps: Some(192)
             })
             .unwrap(),
-            serde_json::json!({"op": "share_start", "monitor": null, "window": 65678, "quality": "high", "border": true, "audio": true})
+            serde_json::json!({"op": "share_start", "monitor": null, "window": 65678, "quality": "high", "border": true, "audio": true, "sound_kbps": 192})
         );
         assert_eq!(
             serde_json::to_value(Command::ShareStop).unwrap(),
@@ -472,7 +478,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Command::ShareQuality {
                 quality: "max",
-                custom: None
+                custom: None,
+                sound_kbps: None
             })
             .unwrap(),
             serde_json::json!({"op": "share_quality", "quality": "max"})

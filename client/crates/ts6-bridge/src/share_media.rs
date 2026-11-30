@@ -3,12 +3,14 @@
 //!
 //! TS6 streams are peer to peer, so each viewer gets its own `ts6-stream`
 //! publisher; the picture is captured and encoded once and the same access
-//! units go to every connected viewer. SDP and ICE payloads are relayed to the
-//! session loop and never logged.
+//! units go to every connected viewer. The computer's sound, when shared, is
+//! encoded once as stereo Opus and goes on each viewer's audio track: it is
+//! part of the stream, never of the voice. SDP and ICE payloads are relayed to
+//! the session loop and never logged.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -34,6 +36,12 @@ const UNIT_QUEUE: usize = 8;
 const COMMAND_QUEUE: usize = MAX_VIEWERS * (MAX_REMOTE_CANDIDATES + 3) + 4;
 /// Fallback sample length before two units give a real one.
 const DEFAULT_SAMPLE: Duration = Duration::from_millis(33);
+/// How often captured sound is encoded and sent (frames are 20 ms each).
+const SOUND_TICK: Duration = Duration::from_millis(10);
+/// Stream sound bitrate when the share does not choose one.
+pub const DEFAULT_SOUND_KBPS: u32 = 128;
+pub const MIN_SOUND_KBPS: u32 = 32;
+pub const MAX_SOUND_KBPS: u32 = 320;
 
 /// Requests from the session loop. Payloads come from the TS6 server.
 pub enum ShareCommand {
@@ -122,6 +130,10 @@ pub struct Source {
 /// Whether the next capture shows Windows' yellow border; set from the share
 /// command just before the capture starts (one share at a time).
 pub static SHOW_BORDER: AtomicBool = AtomicBool::new(true);
+
+/// Bitrate of the shared computer sound in kbit/s; 0 sends no sound. Set by
+/// the session loop when a share starts or changes, read by the worker.
+pub static SOUND_KBPS: AtomicU32 = AtomicU32::new(0);
 
 /// Starts a capture of the given monitor or window.
 pub type Starter = Box<dyn FnMut(CaptureSource, Quality) -> Result<Source, ShareFailure> + Send>;
@@ -212,6 +224,12 @@ async fn run(
     let mut stats_at = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sound_tick = tokio::time::interval(SOUND_TICK);
+    sound_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The encoder and the bitrate it runs at, while sound is shared.
+    let mut sound: Option<(ts6_audio::SoundEncoder, u32)> = None;
+    let mut sound_frame = vec![0.0f32; ts6_audio::SoundEncoder::FRAME];
+    let (mut sound_sent, mut sound_errors) = (0u32, 0u32);
 
     'outer: loop {
         tokio::select! {
@@ -317,15 +335,53 @@ async fn run(
                         if stats_at.elapsed() >= Duration::from_secs(5) {
                             let connected = viewers.values().filter(|v| v.connected).count();
                             if sent + send_errors > 0 || connected > 0 {
-                                tracing::info!(connected, sent, sent_bytes, send_errors, "screen share, last 5 s");
+                                tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, "screen share, last 5 s");
                             }
                             (sent, sent_bytes, send_errors, stats_at) = (0, 0, 0, Instant::now());
+                            (sound_sent, sound_errors) = (0, 0);
                         }
                     }
                     Some(Pumped::Ended) | None => {
                         source = None;
                         if events.send(ShareEvent::Failed(ShareFailure::Capture)).await.is_err() {
                             break;
+                        }
+                    }
+                }
+            }
+            _ = sound_tick.tick() => {
+                let kbps = SOUND_KBPS.load(Ordering::Relaxed);
+                let queue = ts6_audio::system_audio::system_audio();
+                if kbps == 0 || !queue.is_on() {
+                    sound = None;
+                    continue;
+                }
+                match &mut sound {
+                    Some((encoder, at)) if *at != kbps => {
+                        if encoder.set_bitrate(bps(kbps)).is_ok() {
+                            *at = kbps;
+                        }
+                    }
+                    Some(_) => {}
+                    None => match ts6_audio::SoundEncoder::new(bps(kbps)) {
+                        Ok(encoder) => sound = Some((encoder, kbps)),
+                        Err(error) => {
+                            tracing::warn!(%error, "stream sound encoder unavailable");
+                            SOUND_KBPS.store(0, Ordering::Relaxed);
+                            continue;
+                        }
+                    },
+                }
+                let Some((encoder, _)) = sound.as_mut() else { continue };
+                // Everything queued goes out now, so the sound stays with the
+                // picture; the queue itself drops what a stall left behind.
+                while queue.take_frame(&mut sound_frame) {
+                    let Ok(packet) = encoder.encode(&sound_frame) else { break };
+                    let packet = packet.to_vec();
+                    for entry in viewers.values().filter(|v| v.connected) {
+                        match entry.publisher.send_audio(packet.clone()).await {
+                            Ok(()) => sound_sent += 1,
+                            Err(_) => sound_errors += 1,
                         }
                     }
                 }
@@ -399,6 +455,10 @@ async fn add_viewer(bind: IpAddr, viewer: u16) -> Result<(Publisher, String), ()
             Err(())
         }
     }
+}
+
+fn bps(kbps: u32) -> i32 {
+    i32::try_from(kbps.clamp(MIN_SOUND_KBPS, MAX_SOUND_KBPS) * 1000).unwrap_or(128_000)
 }
 
 /// Length of the sample that ends at `time_100ns`, from the previous unit.

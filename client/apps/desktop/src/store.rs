@@ -240,11 +240,6 @@ pub const MAX_PEER_VOLUME: f32 = 4.0;
 /// Default voice activation threshold in dBFS (matches the bridge's default).
 pub const DEFAULT_VAD_DB: f32 = -42.0;
 pub const VAD_MIN_DB: f32 = -70.0;
-/// Voice bitrate presets in kbit/s, and the range of a custom value.
-pub const VOICE_KBPS_PRESETS: [u32; 6] = [32, 64, 96, 128, 192, 320];
-pub const DEFAULT_VOICE_KBPS: u32 = 64;
-pub const VOICE_KBPS_MIN: u32 = 16;
-pub const VOICE_KBPS_MAX: u32 = 320;
 pub const VAD_MAX_DB: f32 = -10.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -260,8 +255,6 @@ pub struct AudioSettings {
     /// Not saved: hearing yourself is a quick check, never a startup surprise.
     #[serde(skip)]
     pub monitor: bool,
-    /// Voice bitrate in kbit/s.
-    pub bitrate_kbps: u32,
 }
 
 impl Default for AudioSettings {
@@ -275,7 +268,6 @@ impl Default for AudioSettings {
             input_device: String::new(),
             output_device: String::new(),
             monitor: false,
-            bitrate_kbps: DEFAULT_VOICE_KBPS,
         }
     }
 }
@@ -323,6 +315,9 @@ pub struct CustomShare {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    /// The shared computer sound, in kbit/s. Its own setting: the
+    /// microphone's quality is chosen in Ajustes → Áudio.
+    pub sound_kbps: u32,
 }
 
 impl Default for CustomShare {
@@ -331,9 +326,14 @@ impl Default for CustomShare {
             height: 1080,
             fps: 30,
             bitrate_kbps: 6000,
+            sound_kbps: SHARE_SOUND_DEFAULT,
         }
     }
 }
+
+/// Stream sound bitrates offered, in kbit/s; the default matches the bridge.
+pub const SHARE_SOUND_KBPS: [u32; 6] = [64, 96, 128, 192, 256, 320];
+pub const SHARE_SOUND_DEFAULT: u32 = 128;
 
 /// Choices offered for a custom share.
 pub const SHARE_HEIGHTS: [u32; 6] = [360, 480, 720, 1080, 1440, 0];

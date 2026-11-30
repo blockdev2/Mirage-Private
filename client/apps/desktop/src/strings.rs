@@ -57,7 +57,6 @@ pub struct Strings {
     pub invite_copied: &'static str,
     pub invite_hint: &'static str,
     pub monitor_title: &'static str,
-    pub voice_bitrate_title: &'static str,
     pub stream_pop_out: &'static str,
     pub stream_pop_in: &'static str,
     pub stream_popped: &'static str,
@@ -462,17 +461,6 @@ impl Strings {
         format!("A versão {version} está pronta para instalar.")
     }
 
-    /// Under the voice bitrate choice: what it costs and what it is good for.
-    pub fn voice_bitrate_hint(&self, kbps: u32) -> String {
-        let note = match kbps {
-            0..=40 => "economiza internet, voz um pouco abafada",
-            41..=80 => "o padrão, voz clara",
-            81..=160 => "voz mais rica",
-            _ => "máxima; ajuda em música, quase nada na voz",
-        };
-        format!("{kbps} kbps · {note}")
-    }
-
     /// "Verificado agora mesmo", "Verificado há 5 min", "… há 3 h", "… há 2 dias".
     pub fn launcher_title(&self, nickname: &str) -> String {
         format!("Para onde vamos, {nickname}?")
@@ -554,7 +542,6 @@ pub const PT: Strings = Strings {
     invite_copied: "Link copiado",
     invite_hint: "Copia um link que leva direto a este canal",
     monitor_title: "Ouvir meu microfone",
-    voice_bitrate_title: "Qualidade da voz (kbps)",
     stream_pop_out: "Abrir em outra janela",
     stream_pop_in: "Trazer de volta",
     stream_popped: "A transmissão está aberta em outra janela.",
@@ -727,7 +714,7 @@ pub const PT: Strings = Strings {
     share_starting: "Iniciando compartilhamento…",
     share_watching: "assistindo",
     share_audio: "Enviar o som do computador",
-    share_audio_hint: "Tudo que toca no computador, menos o próprio Mirage, vai junto com a sua voz. Com o microfone silenciado no servidor, o som não chega.",
+    share_audio_hint: "Tudo que toca no computador, menos o próprio Mirage, vai junto com a transmissão, separado do seu microfone: sai mesmo quando você não fala.",
     share_quality: "Qualidade",
     share_quality_levels: [
         "Leve · 720p 30 fps · 1,5 Mbps",
@@ -742,7 +729,7 @@ pub const PT: Strings = Strings {
     share_border_hint: "O Windows desenha uma borda amarela em volta do que está sendo transmitido. Desligada, ela some (Windows 11); vale a partir da próxima transmissão.",
     share_custom_fps: "FPS",
     share_custom_bitrate: "Taxa de bits",
-    share_custom_audio: "Áudio (kbps)",
+    share_custom_audio: "Som (kbps)",
     share_custom_native: "Original",
     share_screens: "Telas",
     share_windows: "Janelas",

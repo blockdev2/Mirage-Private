@@ -30,7 +30,10 @@ pub mod tone;
 pub mod vad;
 
 pub use capture::{start_capture, Capture, CaptureConfig};
-pub use codec::{VoiceDecoder, VoiceEncoder, FRAME_SAMPLES, MAX_OPUS_FRAME, SAMPLE_RATE};
+pub use codec::{
+    SoundEncoder, VoiceDecoder, VoiceEncoder, FRAME_SAMPLES, MAX_OPUS_FRAME, SAMPLE_RATE,
+    VOICE_MAX_PAYLOAD,
+};
 pub use devices::DeviceInfo;
 pub use meter::RmsMeter;
 pub use mixer::Mixer;

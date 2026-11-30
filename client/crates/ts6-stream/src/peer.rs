@@ -23,8 +23,8 @@ use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
-use rtc::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
-use std::net::IpAddr;
+use rtc::rtp_transceiver::{PayloadType, RTCRtpTransceiverDirection};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -216,6 +216,52 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
     builder.build()
 }
 
+/// The sockets a peer gathers candidates on. A peer bound to every interface
+/// gets one socket per usable address, IPv4 and IPv6 alike, instead of the
+/// library's own expansion of the wildcard, which takes every interface:
+///
+/// - IPv6 is included: the official client (libwebrtc) offers IPv6 candidates,
+///   and between homes behind carrier-grade NAT it is often the only direct path.
+/// - VPN tunnels are left out, as libwebrtc ranks them last: a Tailscale
+///   address (100.64.0.0/10, or IPv6 ULA) can connect two peers on the same
+///   tailnet through its relay servers, a slow and lossy path for video.
+/// - Loopback and link-local addresses reach no remote peer.
+pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
+    if bind != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
+        return vec![SocketAddr::new(bind, 0).to_string()];
+    }
+    let mut addrs: Vec<String> = rtc::shared::ifaces::ifaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
+        .filter(|ip| usable_host_address(*ip))
+        .map(|ip| SocketAddr::new(ip, 0).to_string())
+        .collect();
+    addrs.dedup();
+    if addrs.is_empty() {
+        // Nothing usable found: let the library take every interface.
+        addrs.push(SocketAddr::new(bind, 0).to_string());
+    }
+    addrs
+}
+
+/// Whether a local address can carry a stream to another home.
+pub fn usable_host_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            let carrier_nat = a == 100 && (64..128).contains(&b);
+            !(v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || carrier_nat)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            let link_local = first & 0xffc0 == 0xfe80;
+            let unique_local = first & 0xfe00 == 0xfc00;
+            !(v6.is_loopback() || v6.is_unspecified() || link_local || unique_local)
+        }
+    }
+}
+
 async fn connect(
     bind: IpAddr,
     media: MediaEngine,
@@ -231,21 +277,26 @@ async fn connect(
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(shared))
         .with_runtime(runtime)
-        .with_udp_addrs(vec![format!("{bind}:0")])
+        .with_udp_addrs(udp_addrs(bind))
         .build()
         .await
         .context("cannot create the peer connection")?;
     Ok(Arc::new(connection))
 }
 
-/// Sends one video stream to one viewer. TS6 streams are peer to peer, so a
-/// stream with several viewers has one publisher per viewer.
+/// Sends one stream, picture and sound, to one viewer. TS6 streams are peer to
+/// peer, so a stream with several viewers has one publisher per viewer.
 pub struct Publisher {
     connection: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
     ssrc: u32,
+    /// The stream's sound, Opus stereo. The official client sends a share's
+    /// sound on this track and plays it from there.
+    audio: Arc<TrackLocalStaticSample>,
+    audio_ssrc: u32,
     /// Set once the viewer's answer is applied; nothing is sent before.
     payload_type: Mutex<Option<PayloadType>>,
+    audio_payload_type: Mutex<Option<PayloadType>>,
     remote: Remote,
     signals: Receiver<Signal>,
     connected: Arc<AtomicBool>,
@@ -293,36 +344,49 @@ impl Publisher {
             .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
             .await
             .context("cannot add the video track")?;
-        // The reference publisher offers an inactive audio section next to the
-        // video one (stream audio is not sent), and the official viewer expects both.
-        // The reference publisher's video section is send-only, not send-receive.
+        // Like the official publisher: video then a send-only Opus audio
+        // section in the same stream. Nothing goes out on it unless the share
+        // sends the computer's sound.
+        let audio_ssrc = rand_ssrc();
+        let audio = Arc::new(
+            TrackLocalStaticSample::new(
+                Instant::now(),
+                MediaStreamTrack::new(
+                    "mirage-stream".to_owned(),
+                    "mirage-audio".to_owned(),
+                    "mirage-audio".to_owned(),
+                    RtpCodecKind::Audio,
+                    vec![RTCRtpEncodingParameters {
+                        rtp_coding_parameters: RTCRtpCodingParameters {
+                            ssrc: Some(audio_ssrc),
+                            ..Default::default()
+                        },
+                        codec: opus().rtp_codec,
+                        ..Default::default()
+                    }],
+                ),
+            )
+            .map_err(|_| anyhow!("cannot create the audio track"))?,
+        );
+        connection
+            .add_track(Arc::clone(&audio) as Arc<dyn TrackLocal>)
+            .await
+            .context("cannot add the audio track")?;
+        // The official publisher's sections are send-only, not send-receive.
         for transceiver in connection.get_transceivers().await {
             transceiver
                 .set_direction(RTCRtpTransceiverDirection::Sendonly)
                 .await
-                .context("cannot make the video section send-only")?;
+                .context("cannot make a section send-only")?;
         }
-        let audio = connection
-            .add_transceiver_from_kind(
-                RtpCodecKind::Audio,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    streams: vec![],
-                    send_encodings: vec![],
-                }),
-            )
-            .await
-            .context("cannot add the audio section")?;
-        // Only receive-only sections can be added; make it inactive afterwards.
-        audio
-            .set_direction(RTCRtpTransceiverDirection::Inactive)
-            .await
-            .context("cannot make the audio section inactive")?;
         Ok(Self {
             connection,
             track,
             ssrc,
+            audio,
+            audio_ssrc,
             payload_type: Mutex::new(None),
+            audio_payload_type: Mutex::new(None),
             remote: Remote::default(),
             signals,
             connected,
@@ -361,18 +425,32 @@ impl Publisher {
                     .set_remote_description(answer)
                     .await
                     .context("answer rejected")?;
-                let senders = self.connection.get_senders().await;
-                let sender = senders.first().ok_or_else(|| anyhow!("no video sender"))?;
-                let payload_type = sender
-                    .get_parameters()
-                    .await
-                    .context("cannot read the negotiated codec")?
-                    .rtp_parameters
-                    .codecs
-                    .first()
-                    .map(|codec| codec.payload_type)
-                    .ok_or_else(|| anyhow!("the viewer accepted no codec"))?;
-                *self.payload_type.lock().unwrap_or_else(|e| e.into_inner()) = Some(payload_type);
+                // Each sender's negotiated codec, told apart by its kind.
+                let (mut video, mut audio) = (None, None);
+                for sender in self.connection.get_senders().await {
+                    let parameters = sender
+                        .get_parameters()
+                        .await
+                        .context("cannot read the negotiated codec")?;
+                    if let Some(codec) = parameters.rtp_parameters.codecs.first() {
+                        if codec
+                            .rtp_codec
+                            .mime_type
+                            .eq_ignore_ascii_case(MIME_TYPE_OPUS)
+                        {
+                            audio = Some(codec.payload_type);
+                        } else {
+                            video = Some(codec.payload_type);
+                        }
+                    }
+                }
+                let video = video.ok_or_else(|| anyhow!("the viewer accepted no video codec"))?;
+                *self.payload_type.lock().unwrap_or_else(|e| e.into_inner()) = Some(video);
+                // A viewer that declines sound still gets the picture.
+                *self
+                    .audio_payload_type
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = audio;
                 open_remote(&self.connection, &self.remote).await
             }
             Signal::IceCandidate { sdp, mid, m_line } => {
@@ -410,6 +488,27 @@ impl Publisher {
             })
             .await
             .map_err(|_| anyhow!("cannot send the sample"))
+    }
+
+    /// Sends one 20 ms Opus frame of the stream's sound. Without a viewer
+    /// answer, or when the viewer declined sound, it is dropped.
+    pub async fn send_audio(&self, opus: Vec<u8>) -> Result<()> {
+        let Some(payload_type) = *self
+            .audio_payload_type
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        else {
+            return Ok(());
+        };
+        self.audio
+            .sample_writer(self.audio_ssrc, payload_type)
+            .write_sample(&Sample {
+                data: opus.into(),
+                duration: Duration::from_millis(20),
+                ..Sample::new(Instant::now())
+            })
+            .await
+            .map_err(|_| anyhow!("cannot send the sound"))
     }
 
     pub async fn close(&self) {
@@ -530,5 +629,42 @@ mod configuration_tests {
         // A TURN URL would fail here for lack of credentials; STUN needs none.
         assert!(servers[0].urls().is_ok());
         assert!(servers[0].urls.iter().all(|url| url.starts_with("stun:")));
+    }
+}
+
+#[cfg(test)]
+mod addr_tests {
+    use super::*;
+
+    #[test]
+    fn vpn_loopback_and_link_local_addresses_are_left_out() {
+        let ok = |text: &str| usable_host_address(text.parse().unwrap());
+        assert!(ok("192.168.1.20"));
+        assert!(ok("10.0.0.5"));
+        assert!(ok("203.0.113.9"));
+        assert!(ok("2804:14c::1"));
+        assert!(!ok("100.104.239.60"), "Tailscale / carrier NAT");
+        assert!(!ok("100.64.15.101"));
+        assert!(ok("100.128.0.1"), "just past 100.64.0.0/10");
+        assert!(!ok("fd7a:115c:a1e0::1"), "Tailscale IPv6 (ULA)");
+        assert!(!ok("127.0.0.1"));
+        assert!(!ok("::1"));
+        assert!(!ok("169.254.3.4"));
+        assert!(!ok("fe80::1"));
+    }
+
+    #[test]
+    fn every_interface_means_each_usable_address() {
+        let addrs = udp_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert!(!addrs.is_empty());
+        for addr in &addrs {
+            let ip = addr.parse::<SocketAddr>().unwrap().ip();
+            assert!(
+                ip.is_unspecified() || usable_host_address(ip),
+                "{ip} should be left out"
+            );
+        }
+        // A peer pinned to one address stays on it.
+        assert_eq!(udp_addrs(IpAddr::V4(Ipv4Addr::LOCALHOST)), ["127.0.0.1:0"]);
     }
 }

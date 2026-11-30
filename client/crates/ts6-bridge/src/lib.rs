@@ -57,13 +57,17 @@ fn init_logging(default_filter: &str) {
             .ok()
     });
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
-    let _ = match file {
+    let result = match file.as_ref().and_then(|f| f.try_clone().ok()) {
         Some(file) => builder
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(file))
             .try_init(),
         None => builder.try_init(),
     };
+    if let (Err(error), Some(mut file)) = (result, file) {
+        use std::io::Write;
+        let _ = writeln!(file, "logging could not start: {error}");
+    }
 }
 
 pub fn main_entry() -> anyhow::Result<()> {
@@ -464,6 +468,8 @@ async fn session_task(
     // Our own screen share: signaling state and the capture/peer worker.
     let mut share = share::ShareRegistry::default();
     let mut sharer: Option<share_media::ShareWorker> = None;
+    // The computer's sound while a share sends it (process loopback, Windows).
+    let mut share_sound: Option<ShareSound> = None;
     let mut own_channel: Option<u64> = None;
     let mut engine = audio::AudioEngine::new();
     let mut config = audio::AudioConfig::default();
@@ -734,6 +740,7 @@ async fn session_task(
                 custom,
                 border,
                 audio,
+                sound_kbps,
             }) => {
                 share_media::SHOW_BORDER
                     .store(border.unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
@@ -751,8 +758,11 @@ async fn session_task(
                         // Stream sound is best effort: where the system cannot
                         // capture it the share goes ahead without sound.
                         let audio = audio
-                            && match engine.set_stream_audio(true) {
-                                Ok(()) => true,
+                            && match ShareSound::start() {
+                                Ok(started) => {
+                                    share_sound = Some(started);
+                                    true
+                                }
                                 Err(reason) => {
                                     log(
                                         &events,
@@ -762,6 +772,14 @@ async fn session_task(
                                     false
                                 }
                             };
+                        share_media::SOUND_KBPS.store(
+                            if audio {
+                                sound_kbps.unwrap_or(share_media::DEFAULT_SOUND_KBPS)
+                            } else {
+                                0
+                            },
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         share.start(own, source, quality, audio, std::time::Instant::now())
                     }
                     None => vec![share::Action::Publish {
@@ -773,7 +791,14 @@ async fn session_task(
                 share_actions(actions, session.as_mut(), &mut sharer, &events, &internal);
                 None
             }
-            Some(Command::ShareQuality { quality, custom }) => {
+            Some(Command::ShareQuality {
+                quality,
+                custom,
+                sound_kbps,
+            }) => {
+                if let (Some(kbps), Some(_)) = (sound_kbps, share_sound.as_ref()) {
+                    share_media::SOUND_KBPS.store(kbps, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let (Some(worker), Some(quality)) = (
                     sharer.as_ref(),
                     protocol::share_quality(Some(&quality), custom),
@@ -801,8 +826,9 @@ async fn session_task(
             other => other,
         };
         // The computer's sound follows the share: off as soon as none is running.
-        if share.is_idle() && engine.stream_audio_on() {
-            let _ = engine.set_stream_audio(false);
+        if share.is_idle() && share_sound.is_some() {
+            share_sound = None;
+            share_media::SOUND_KBPS.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(command) = pending {
             // A new or ended session: the next snapshot is our own join.
@@ -893,6 +919,28 @@ fn stream_actions(
                     reason,
                 },
             ),
+        }
+    }
+}
+
+/// Captures the computer's sound (everything but Mirage) for a share while
+/// alive; the share worker reads it from `ts6_audio::system_audio`.
+struct ShareSound {
+    #[cfg(windows)]
+    _capture: ts6_audio::loopback::Loopback,
+}
+
+impl ShareSound {
+    fn start() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            ts6_audio::loopback::Loopback::start(std::process::id())
+                .map(|capture| Self { _capture: capture })
+                .map_err(|error| format!("{error:#}"))
+        }
+        #[cfg(not(windows))]
+        {
+            Err("stream sound needs Windows".to_owned())
         }
     }
 }
@@ -1446,14 +1494,9 @@ async fn apply_command(
             vad_threshold,
             noise_suppression,
             monitor,
-            bitrate_kbps,
         } => {
             if let Some(monitor) = monitor {
                 config.monitor = monitor;
-            }
-            if let Some(kbps) = bitrate_kbps {
-                let kbps = kbps.clamp(audio::MIN_VOICE_KBPS, audio::MAX_VOICE_KBPS);
-                config.bitrate = i32::try_from(kbps * 1000).unwrap_or(audio::DEFAULT_VOICE_BITRATE);
             }
             if let Some(level) = noise_suppression {
                 config.noise_suppression = ts6_audio::denoise::NoiseSuppression::from_level(level);

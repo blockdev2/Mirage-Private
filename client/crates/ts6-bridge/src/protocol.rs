@@ -204,9 +204,6 @@ pub enum Command {
         /// Hear our own processed microphone locally.
         #[serde(default)]
         monitor: Option<bool>,
-        /// Opus voice bitrate in kbit/s (6 to 510).
-        #[serde(default)]
-        bitrate_kbps: Option<u32>,
     },
     /// Ask for the device lists again (after plugging a headset, for example).
     Devices,
@@ -283,9 +280,13 @@ pub enum Command {
         /// Show Windows' yellow capture border (the default).
         #[serde(default)]
         border: Option<bool>,
-        /// Send the computer's sound (all but Mirage) in our voice.
+        /// Send the computer's sound (all but Mirage) on the stream's own
+        /// audio track. It never goes into the voice.
         #[serde(default)]
         audio: bool,
+        /// Bitrate of that sound in kbit/s; absent is the default.
+        #[serde(default)]
+        sound_kbps: Option<u32>,
     },
     /// Stop sharing.
     ShareStop,
@@ -295,6 +296,9 @@ pub enum Command {
         quality: String,
         #[serde(default)]
         custom: Option<CustomQuality>,
+        /// A new bitrate for the shared sound, in kbit/s.
+        #[serde(default)]
+        sound_kbps: Option<u32>,
     },
     /// Internal: a report from the screen share worker.
     #[serde(skip)]
