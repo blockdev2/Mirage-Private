@@ -10,7 +10,7 @@ anyhow = "1"
 async-trait = "0.1"
 serde_json = "1"
 tracing = "0.1"
-tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 rtc = "0.21.1"
 webrtc = "0.21.1"
 socket2 = "0.6"

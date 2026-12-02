@@ -222,9 +222,8 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
 ///
 /// - IPv6 is included: the official client (libwebrtc) offers IPv6 candidates,
 ///   and between homes behind carrier-grade NAT it is often the only direct path.
-/// - VPN tunnels are left out, as libwebrtc ranks them last: a Tailscale
-///   address (100.64.0.0/10, or IPv6 ULA) can connect two peers on the same
-///   tailnet through its relay servers, a slow and lossy path for video.
+/// - VPN tunnels such as Tailscale (100.64.0.0/10, IPv6 ULA) are kept: two
+///   friends on one tailnet may have no other path between them.
 /// - Loopback and link-local addresses reach no remote peer.
 pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
     if bind != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
@@ -248,16 +247,11 @@ pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
 /// Whether a local address can carry a stream to another home.
 pub fn usable_host_address(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
-            let carrier_nat = a == 100 && (64..128).contains(&b);
-            !(v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || carrier_nat)
-        }
+        IpAddr::V4(v4) => !(v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()),
         IpAddr::V6(v6) => {
             let first = v6.segments()[0];
             let link_local = first & 0xffc0 == 0xfe80;
-            let unique_local = first & 0xfe00 == 0xfc00;
-            !(v6.is_loopback() || v6.is_unspecified() || link_local || unique_local)
+            !(v6.is_loopback() || v6.is_unspecified() || link_local)
         }
     }
 }
@@ -637,16 +631,14 @@ mod addr_tests {
     use super::*;
 
     #[test]
-    fn vpn_loopback_and_link_local_addresses_are_left_out() {
+    fn loopback_and_link_local_addresses_are_left_out() {
         let ok = |text: &str| usable_host_address(text.parse().unwrap());
         assert!(ok("192.168.1.20"));
         assert!(ok("10.0.0.5"));
         assert!(ok("203.0.113.9"));
         assert!(ok("2804:14c::1"));
-        assert!(!ok("100.104.239.60"), "Tailscale / carrier NAT");
-        assert!(!ok("100.64.15.101"));
-        assert!(ok("100.128.0.1"), "just past 100.64.0.0/10");
-        assert!(!ok("fd7a:115c:a1e0::1"), "Tailscale IPv6 (ULA)");
+        assert!(ok("100.104.239.60"), "Tailscale: may be the only path");
+        assert!(ok("fd7a:115c:a1e0::1"), "Tailscale IPv6 (ULA)");
         assert!(!ok("127.0.0.1"));
         assert!(!ok("::1"));
         assert!(!ok("169.254.3.4"));
