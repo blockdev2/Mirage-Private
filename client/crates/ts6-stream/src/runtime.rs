@@ -24,7 +24,26 @@ pub const SOCKET_BUFFER: usize = 8 * 1024 * 1024;
 
 /// The default runtime with `SOCKET_BUFFER` on every UDP socket.
 pub fn media_runtime() -> Option<Arc<dyn Runtime>> {
-    default_runtime().map(|inner| Arc::new(BigBuffers { inner }) as Arc<dyn Runtime>)
+    default_runtime().map(|inner| Arc::new(BigBuffers { inner, own: None }) as Arc<dyn Runtime>)
+}
+
+/// Like [`media_runtime`], but every task, the peer's driver included, and
+/// every socket live on the returned tokio runtime. Shutting that runtime
+/// down ends the peer for sure: webrtc otherwise runs drivers on a shared
+/// process-wide pool, where one stuck peer stalled every later one.
+pub fn owned_media_runtime() -> Option<(Arc<dyn Runtime>, tokio::runtime::Runtime)> {
+    let own = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("stream-peer")
+        .enable_all()
+        .build()
+        .ok()?;
+    let inner = default_runtime()?;
+    let runtime = BigBuffers {
+        inner,
+        own: Some(own.handle().clone()),
+    };
+    Some((Arc::new(runtime) as Arc<dyn Runtime>, own))
 }
 
 /// Best effort: a refused size keeps the system default, as before.
@@ -36,6 +55,16 @@ fn enlarge(socket: &std::net::UdpSocket) {
 
 struct BigBuffers {
     inner: Arc<dyn Runtime>,
+    /// The peer's own runtime, when it has one.
+    own: Option<tokio::runtime::Handle>,
+}
+
+impl BigBuffers {
+    /// Runs `f` inside the peer's own runtime, so what it creates lives there.
+    fn within<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _guard = self.own.as_ref().map(|handle| handle.enter());
+        f()
+    }
 }
 
 impl fmt::Debug for BigBuffers {
@@ -46,7 +75,7 @@ impl fmt::Debug for BigBuffers {
 
 impl Runtime for BigBuffers {
     fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) -> Box<dyn JoinHandle> {
-        self.inner.spawn(future)
+        self.within(|| self.inner.spawn(future))
     }
 
     fn spawn_reactor(
@@ -54,19 +83,23 @@ impl Runtime for BigBuffers {
         reactor_pool_size: usize,
         future: Pin<Box<dyn Future<Output = ()> + Send>>,
     ) -> Box<dyn JoinHandle> {
-        self.inner.spawn_reactor(reactor_pool_size, future)
+        match &self.own {
+            // A plain task on the peer's runtime instead of the shared pool.
+            Some(_) => self.spawn(future),
+            None => self.inner.spawn_reactor(reactor_pool_size, future),
+        }
     }
 
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         enlarge(&socket);
-        self.inner.wrap_udp_socket(socket)
+        self.within(|| self.inner.wrap_udp_socket(socket))
     }
 
     fn wrap_tcp_listener(
         &self,
         listener: std::net::TcpListener,
     ) -> io::Result<Arc<dyn AsyncTcpListener>> {
-        self.inner.wrap_tcp_listener(listener)
+        self.within(|| self.inner.wrap_tcp_listener(listener))
     }
 
     fn connect_tcp<'a>(
@@ -88,11 +121,11 @@ impl Runtime for BigBuffers {
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        self.inner.sleep(duration)
+        self.within(|| self.inner.sleep(duration))
     }
 
     fn interval(&self, period: Duration) -> Box<dyn AsyncInterval> {
-        self.inner.interval(period)
+        self.within(|| self.inner.interval(period))
     }
 
     fn block_on(&self, future: Pin<Box<dyn Future<Output = ()> + '_>>) {

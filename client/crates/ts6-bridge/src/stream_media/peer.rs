@@ -33,6 +33,8 @@ use webrtc::peer_connection::{
 
 /// Remote candidates accepted per stream.
 pub(super) const MAX_REMOTE_CANDIDATES: usize = 64;
+/// How long a closing peer may take before it is abandoned.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Largest ICE JSON accepted from a publisher.
 const MAX_ICE_JSON: usize = 2 * 1024;
 /// First picture deadline after the answer is sent.
@@ -55,6 +57,8 @@ struct Active {
     stream: String,
     generation: u64,
     peer: Arc<dyn PeerConnection>,
+    /// Dropped after the peer: ends every task and socket the peer left.
+    _own: OwnRuntime,
     remote_candidates: usize,
     first_frame_by: Option<tokio::time::Instant>,
 }
@@ -72,7 +76,13 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                     // (an offer moments after the first one). Answering that
                     // with a new peer drops a working picture for one the
                     // publisher never accepts, so answer on the same peer.
-                    if let Some(current) = active.as_ref().filter(|a| a.stream == stream) {
+                    // Only once it plays: a second offer while still connecting
+                    // replaces a start the publisher gave up on, and answering it
+                    // on the half-built peer left the watch stuck until timeout.
+                    if let Some(current) = active
+                        .as_ref()
+                        .filter(|a| a.stream == stream && a.first_frame_by.is_none())
+                    {
                         if let Some(answer) = renegotiate(&current.peer, &sdp).await {
                             tracing::info!("stream viewer: renegotiated on the same connection");
                             let _ = events.try_send(WorkerEvent::Answer { stream, sdp: answer });
@@ -165,7 +175,22 @@ async fn close(active: &mut Option<Active>) {
     if let Some(current) = active.take() {
         frames().close();
         ts6_audio::stream_audio::stream_audio().clear();
-        let _ = current.peer.close().await;
+        // Closing a failed peer could hang forever, which wedged the worker
+        // ("queue full") and left the old peer talking to the publisher.
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, current.peer.close()).await;
+        drop(current);
+    }
+}
+
+/// A peer's own tokio runtime; dropping it stops all its work at once.
+struct OwnRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for OwnRuntime {
+    fn drop(&mut self) {
+        // Never blocks, so it is safe inside the worker's async loop.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 
@@ -252,7 +277,8 @@ async fn start(
     internal: &UnboundedSender<Internal>,
 ) -> Result<Active, FailReason> {
     check_offer(sdp).map_err(|_| FailReason::Unsupported)?;
-    let runtime = ts6_stream::media_runtime().ok_or(FailReason::Network)?;
+    let (runtime, own) = ts6_stream::owned_media_runtime().ok_or(FailReason::Network)?;
+    let own = OwnRuntime(Some(own));
     let mut engine = MediaEngine::default();
     // High (what the official client offers) and constrained baseline.
     for (profile, payload_type) in [("640c1f", 102), ("42e01f", 125)] {
@@ -299,7 +325,8 @@ async fn start(
         .with_interceptor_registry(registry)
         .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
         .with_runtime(runtime)
-        .with_udp_addrs(ts6_stream::udp_addrs(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+        // Same as 0.2.2: the per-interface list broke watching official clients.
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
         .build()
         .await
         .map_err(|_| FailReason::Network)?;
@@ -314,12 +341,15 @@ async fn start(
     .await;
     let answer = match (negotiated, peer.local_description().await) {
         (Ok(()), Some(answer)) => {
-            let (level, version) = ts6_stream::next_level();
-            ts6_stream::shape(&answer.sdp, level, version)
+            // A new peer's first answer is session version 2, as in a fresh
+            // process; a higher one (left over from an earlier watch) made
+            // the official client reject the answer and offer again.
+            let (level, _) = ts6_stream::next_level();
+            ts6_stream::shape(&answer.sdp, level, 2)
         }
         _ => {
             frames().close();
-            let _ = peer.close().await;
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, peer.close()).await;
             return Err(FailReason::Unsupported);
         }
     };
@@ -339,6 +369,7 @@ async fn start(
         stream: stream.to_owned(),
         generation,
         peer,
+        _own: own,
         remote_candidates: 0,
         first_frame_by: Some(tokio::time::Instant::now() + FIRST_FRAME),
     })
