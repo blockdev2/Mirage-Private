@@ -25,7 +25,7 @@ tower-http = { version = "0.7", features = ["fs", "trace"] }
 reqwest = { version = "0.13", default-features = false, features = ["default-tls"] }
 # Watching TS6 screen streams (WebRTC from the official client).
 webrtc = "=0.21.1"
-rtc = "=0.21.1"
+rtc = "=0.21.2"
 async-trait = "0.1"
 
 [target.'cfg(windows)'.dependencies]
