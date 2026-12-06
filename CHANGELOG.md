@@ -4,6 +4,8 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **The stream overlay hides while you watch.** The AO VIVO badge, the close and pop-out buttons and the volume bar fade out after 2.5 seconds without mouse movement, and come back when the mouse moves over the picture, like a video player. The cursor hides with them.
+
 - **Watching a friend's stream works again.** 0.2.3 left Tailscale addresses out of streams, but friends on one tailnet may have no other path, so watching an official-client stream never connected. Tailscale is used again for watching and sharing, and the viewer gathers candidates the way 0.2.2 did. Verified by watching an official-client stream from a separate test identity.
 
 - **Watching and sharing take the paths the official client takes.** Peers listened on IPv4 only and on every interface, VPN tunnels included. They now listen on each usable address, IPv6 included (the official client offers IPv6, often the only direct path between homes behind carrier-grade NAT), and leave out Tailscale and carrier-NAT addresses (100.64.0.0/10, IPv6 ULA) as libwebrtc ranks VPNs last: two peers on the same tailnet could connect through its relays, a slow and lossy path that made the picture bad. Loopback and link-local addresses are skipped too. Each remote candidate is now logged by kind (for example "udp srflx ipv6"), never by address. Verified with two test identities through a real server (picture, sound, IPv4 and IPv6 candidates), an IPv6-only loopback stream, and a 20% packet-loss path where retransmission kept all 180 frames decoding.
