@@ -372,6 +372,35 @@ impl App {
         }
         let fullscreen = watching.fullscreen;
 
+        // Like a video player: the overlay shows while the pointer moves over the
+        // stage (or something is pressed) and fades out after a short idle.
+        const IDLE_HIDE: f64 = 2.5;
+        let idle_id = ui.scope_id().with("stream-idle");
+        let now = ui.input(|i| i.time);
+        let over = ui.rect_contains_pointer(stage);
+        if over && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()) {
+            ui.data_mut(|d| d.insert_temp(idle_id, now));
+        }
+        let last_active = ui.data(|d| d.get_temp::<f64>(idle_id)).unwrap_or(f64::MIN);
+        let idle_left = last_active + IDLE_HIDE - now;
+        let show = picture.is_none() || (over && idle_left > 0.0);
+        if show && idle_left > 0.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(idle_left));
+        }
+        let opacity = ui.ctx().animate_bool(idle_id.with("fade"), show);
+        if opacity <= 0.0 {
+            if over {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
+            if toggle_fullscreen {
+                watching.fullscreen = !watching.fullscreen;
+            }
+            return;
+        }
+        let mut painter = painter;
+        painter.multiply_opacity(opacity);
+
         // Who is live, top-left.
         let badge = live_badge(&painter, stage.left_top() + vec2(12.0, 12.0), t.live_badge);
         painter.text(
@@ -392,6 +421,7 @@ impl App {
             egui::StrokeKind::Inside,
         );
         let mut tools = ui.new_child(UiBuilder::new().max_rect(close));
+        tools.multiply_opacity(opacity);
         if theme::glyph_button(&mut tools, icon::X, t.stop_watching, 36.0, 0.0)
             .on_hover_text(t.stop_watching)
             .clicked()
@@ -414,6 +444,7 @@ impl App {
             t.stream_pop_out
         };
         let mut pop_ui = ui.new_child(UiBuilder::new().max_rect(pop));
+        pop_ui.multiply_opacity(opacity);
         if theme::glyph_button(&mut pop_ui, icon::ARROW_SQUARE_OUT, pop_label, 36.0, 0.0)
             .on_hover_text(pop_label)
             .clicked()
@@ -443,6 +474,7 @@ impl App {
                 .max_rect(bar.shrink2(vec2(4.0, 2.0)))
                 .layout(Layout::left_to_right(Align::Center)),
         );
+        controls.multiply_opacity(opacity);
         let (muted, mut volume) = (sink.muted(), sink.volume());
         let glyph = if muted || volume <= 0.0 {
             icon::SPEAKER_SLASH
