@@ -14,7 +14,7 @@ use super::App;
 use crate::protocol::{Command, Device};
 use crate::store::{
     AvatarError, NoiseLevel, TransmitMode, AVATAR_EXTENSIONS, NICKNAME_MAX_CHARS, VAD_MAX_DB,
-    VAD_MIN_DB, VOICE_BITRATES_KBPS,
+    VAD_MIN_DB, VOICE_BITRATES_KBPS, VOICE_BITRATE_LABELS,
 };
 use crate::strings::Strings;
 use crate::theme::{self, icon, Tone};
@@ -701,12 +701,11 @@ impl App {
                 changed_live |= audio.noise != before;
                 ui.add_space(14.0);
                 sub_heading(ui, t.voice_bitrate_title);
-                let labels = ["64 kbps", "96 kbps", "128 kbps", "160 kbps"];
                 let selected = VOICE_BITRATES_KBPS
                     .iter()
                     .position(|kbps| *kbps == audio.bitrate_kbps)
                     .unwrap_or(0);
-                if let Some(index) = segmented(ui, &labels, selected) {
+                if let Some(index) = segmented(ui, &VOICE_BITRATE_LABELS, selected) {
                     audio.bitrate_kbps = VOICE_BITRATES_KBPS[index];
                     changed_live = true;
                 }

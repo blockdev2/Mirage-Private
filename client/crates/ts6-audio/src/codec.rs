@@ -24,7 +24,8 @@ pub struct VoiceEncoder {
 }
 
 impl VoiceEncoder {
-    /// `bitrate_bps` is the target bitrate; our callers normally request 64 kbit/s.
+    /// `bitrate_bps` is the target bitrate. The app offers 64–160 kbit/s; the
+    /// CLI and tone diagnostics keep 64 kbit/s.
     pub fn new(bitrate_bps: i32) -> Result<Self> {
         let encoder = Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
             .context("creating opus encoder")?;
@@ -239,10 +240,12 @@ mod tests {
     }
 
     #[test]
-    fn every_offered_voice_bitrate_fits_one_packet() {
+    fn every_offered_voice_bitrate_fits_one_packet_and_higher_uses_more() {
+        let mut totals = Vec::new();
         for bitrate in [64_000, 96_000, 128_000, 160_000] {
             let mut encoder = VoiceEncoder::new(bitrate).expect("encoder");
             let mut seed = 1u32;
+            let mut total = 0;
             for _ in 0..50 {
                 let frame: Vec<f32> = (0..FRAME_SAMPLES)
                     .map(|_| {
@@ -256,8 +259,14 @@ mod tests {
                     "{bitrate} bit/s produced {} bytes",
                     encoded.len()
                 );
+                total += encoded.len();
             }
+            totals.push(total);
         }
+        assert!(
+            totals[3] > totals[0],
+            "160 kbit/s must use more than 64 kbit/s on noise: {totals:?}"
+        );
     }
 
     #[test]

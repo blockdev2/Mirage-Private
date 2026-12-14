@@ -246,6 +246,7 @@ pub const VAD_MAX_DB: f32 = -10.0;
 /// same 64..=160 range; above 160 kbit/s a 20 ms frame no longer fits one
 /// TeamSpeak voice packet.
 pub const VOICE_BITRATES_KBPS: [u32; 4] = [64, 96, 128, 160];
+pub const VOICE_BITRATE_LABELS: [&str; 4] = ["64 kbps", "96 kbps", "128 kbps", "160 kbps"];
 pub const VOICE_BITRATE_DEFAULT_KBPS: u32 = 64;
 
 fn nearest_voice_bitrate(kbps: u32) -> u32 {
@@ -1055,6 +1056,23 @@ mod tests {
         assert_eq!(nearest_voice_bitrate(0), 64);
         assert_eq!(nearest_voice_bitrate(100), 96);
         assert_eq!(nearest_voice_bitrate(320), 160);
+    }
+
+    #[test]
+    fn voice_bitrate_labels_match_the_choices() {
+        for (label, kbps) in VOICE_BITRATE_LABELS.iter().zip(VOICE_BITRATES_KBPS) {
+            assert_eq!(*label, format!("{kbps} kbps"));
+        }
+    }
+
+    #[test]
+    fn an_out_of_range_saved_voice_bitrate_is_snapped_on_load() {
+        let path = temp_file();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"audio":{"bitrate_kbps":320}}"#).unwrap();
+        let store = Store::open_at(Some(path.clone()));
+        assert_eq!(store.data.audio.bitrate_kbps, 160);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]
