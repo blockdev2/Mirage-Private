@@ -4,6 +4,8 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Expand the stream and hide the participants.** A focus button in the stream's bottom-right controls hides the participant cards and lets the picture use the full main-area width; the chat and call controls stay where they are. The same button restores the cards, and the mode ends with the stream.
+
 - **The stream overlay hides while you watch.** The AO VIVO badge, the close and pop-out buttons and the volume bar fade out after 2.5 seconds without mouse movement, and come back when the mouse moves over the picture, like a video player. The cursor hides with them.
 
 - **Watching a friend's stream works again.** 0.2.3 left Tailscale addresses out of streams, but friends on one tailnet may have no other path, so watching an official-client stream never connected. Tailscale is used again for watching and sharing, and the viewer gathers candidates the way 0.2.2 did. Verified by watching an official-client stream from a separate test identity.

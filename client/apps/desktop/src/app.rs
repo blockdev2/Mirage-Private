@@ -48,6 +48,16 @@ const SIDEBAR_WIDTH: f32 = 272.0;
 const STATUS_BAR_HEIGHT: f32 = 40.0;
 /// Widest the count, view switch and participant cards may grow together.
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
+
+/// The participant/stage area's width. A focused stream may use the whole main
+/// area; everything else keeps the centered reading width.
+fn content_width(available: f32, focus: bool) -> f32 {
+    if focus {
+        available
+    } else {
+        available.min(CONTENT_MAX_WIDTH)
+    }
+}
 const CARD_MIN_WIDTH: f32 = 220.0;
 const CARD_MIN_HEIGHT: f32 = 96.0;
 /// Smallest chat-history area worth drawing; below it the history is skipped.
@@ -1740,8 +1750,10 @@ impl App {
             .filter(|c| Some(c.channel_id) == channel_id)
             .collect();
 
-        // The cards sit in one centered column.
-        let width = ui.available_width().min(CONTENT_MAX_WIDTH);
+        // The cards sit in one centered column. A focused stream may use the
+        // whole main area instead.
+        let focus = self.watching.as_ref().is_some_and(|w| w.focus);
+        let width = content_width(ui.available_width(), focus);
         let left = ui.max_rect().left() + ((ui.available_width() - width) / 2.0).max(0.0);
         let area = Rect::from_min_size(
             pos2(left, ui.cursor().top()),
@@ -3656,7 +3668,15 @@ fn visible_bounds(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{visible_bounds, LOGO};
+    use super::{content_width, visible_bounds, LOGO};
+
+    #[test]
+    fn focus_lets_the_stream_use_the_full_width() {
+        assert_eq!(content_width(1400.0, false), 1040.0);
+        assert_eq!(content_width(900.0, false), 900.0);
+        assert_eq!(content_width(1400.0, true), 1400.0);
+        assert_eq!(content_width(900.0, true), 900.0);
+    }
 
     #[test]
     fn logo_has_a_visible_crop() {
