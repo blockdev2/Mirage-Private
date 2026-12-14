@@ -4,11 +4,11 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
-- **The share now really uses the bitrate you choose.** `setupstream` announced 3000 kbit/s for every quality, so a 1080p60 or "Tela" share told the server and viewers it was a 3 Mbit/s stream. It now announces the selected preset (or the custom value), and the hardware encoder is asked for peak-constrained VBR with the preset as its average and 1.5× as its ceiling. The H.264 level in the SDP is unchanged; watching the higher presets from the official client remains a live test.
+- **The share now asks for the bitrate you choose.** `setupstream` announced 3000 kbit/s for every quality, so a 1080p60 or "Tela" share told the server and viewers it was a 3 Mbit/s stream. It now announces the selected preset (or the custom value), and the hardware encoder is asked for peak-constrained VBR with the preset as its average and 1.5× as its ceiling. The H.264 level in the SDP is unchanged; watching the higher presets from the official client remains a live test.
 
 - **Voice can use more bandwidth again, safely.** The voice bitrate is selectable at 64, 96, 128 or 160 kbit/s (64 is the default). 160 kbit/s still fits one TeamSpeak voice packet, unlike the old 320 kbit/s option whose frames never reached listeners.
 
-- **Optional TURN relay and IPv6 for the native viewer.** `MIRAGE_TURN_URL`, `MIRAGE_TURN_USERNAME` and `MIRAGE_TURN_CREDENTIAL` add a `turn:` UDP relay (with `MIRAGE_TURN_RELAY_ONLY=1` for relay-only); credentials are never logged. The native viewer now binds IPv4 and IPv6 wildcards, so a publisher reachable only over IPv6 can be watched. No live cross-NAT or TURN test was run.
+- **Optional TURN relay and IPv6 for the native viewer.** `MIRAGE_TURN_URL`, `MIRAGE_TURN_USERNAME` and `MIRAGE_TURN_CREDENTIAL` add a `turn:` UDP relay (with `MIRAGE_TURN_RELAY_ONLY=1` for relay-only); credentials are never logged. The native viewer now binds IPv4 and IPv6 wildcards, so it can gather IPv6 candidates; an IPv6-only end-to-end path is unverified. No live cross-NAT or TURN test was run.
 
 - **A microphone frame during automatic reconnect no longer ends the call.** The library reconnects a timed-out session itself; audio that arrives during that window is dropped instead of being treated as a fatal send error.
 

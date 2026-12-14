@@ -58,7 +58,7 @@
 
 - [x] Add pure tests for the rate arithmetic (including the 50 Mbit/s overflow case), the mode constant, and the debug-only helper.
 - [x] Run the tests; the 50 Mbit/s case exposed a `u32` overflow, fixed by computing the ceiling in `u64`.
-- [x] Apply `AVEncCommonRateControlMode`, `AVEncCommonMeanBitRate`, `AVEncCommonMaxBitRate` and `AVEncCommonBufferSize` before `SetOutputType`.
+- [x] Apply `AVEncCommonRateControlMode`, `AVEncCommonMeanBitRate`, `AVEncCommonMaxBitRate` and `AVEncCommonBufferSize` before `SetOutputType`. The H.264 HRD buffer is in bytes: one second at the mean (`mean_bps / 8`), not bits.
 - [x] Re-apply the rate and `MF_MT_AVG_BITRATE` in `renegotiate`.
 - [x] Re-run `cargo test -p ts6-capture --lib`; all 21 passed.
 - [x] Commit `feat: cap H.264 share bitrate with peak-constrained VBR`.
@@ -93,7 +93,8 @@
 - Produces: `TurnServer { urls, username, credential, relay_only }` with redacted `Debug`; `configuration_with_turn(bind, Option<&TurnServer>)`; `Publisher::with_turn` and `Viewer::with_turn`; bridge environment loader.
 
 - [x] Add configuration tests for STUN+TURN, credentials, relay-only policy, loopback exclusion, and redacted debug output.
-- [x] Add the bridge `from_env` loader with `turn:` UDP validation and credential-presence checks.
+- [x] Add the bridge `from_env` loader with `turn:` UDP validation, credential-presence checks, and a pure `from_values` helper for tests.
+- [x] Validate every URL with the ICE parser (`TurnServer::validate`); a malformed optional relay is dropped and the direct path remains.
 - [x] Wire the publisher and the bridge viewer through the loader.
 - [x] Run `cargo test -p ts6-stream --lib` and `cargo test -p ts6-bridge --lib`; all passed.
 - [x] Commit with the IPv6 change.
@@ -139,6 +140,8 @@
 - [x] Run `./scripts/build.ps1 test --locked --workspace` (passed; 36 audio, 82 bridge, 21 capture, 48 core, 93 desktop, 15 stream, plus ignored hardware/network tests).
 - [x] Run `python scripts/check_repository.py` (0 findings).
 - [x] Run `npm ci --ignore-scripts`, `npm run build`, `npm audit` in `client/apps/ui` (passed, 0 vulnerabilities).
+- [x] Run `python scripts/smoke_bridge.py --binary client/target/debug/ts6-bridge.exe` (passed: assets, six Host/Origin cases, native refresh, oversized input).
+- [x] Run the ignored hardware smoke `PRESET=max SECS=3` (passed: 1920x1080@60, 41.2 units/s, 2322 kbit/s measured on a mostly still screen; it proves the MFT accepts the rate-control configuration, not that the target rate is reached).
 - [x] Commit the documentation.
 
 ## Deferred (not in this branch)
@@ -150,3 +153,10 @@
 - **Media transfer idle timeout and progress:** current 20 s total timeout caps a 5 MB attachment at about 2 Mbit/s; changing it requires streaming to/from disk.
 - **`ts3server://` deep-link parsing:** the UI generates these links today but does not parse them; unrelated to stream bandwidth.
 - **SFU / simulcast / more than four viewers:** needs a different topology and server support; the current P2P uplink is viewers × bitrate.
+
+## Residual limitations after review
+
+- The bridge viewer's `[::]` wildcard is exercised only by the existing IPv4-publisher loopback test; `ts6-stream` has a separate IPv6 loopback test. A bridge-level IPv6 publisher test was not added.
+- The reconnect behavior is covered by a predicate test, not a fake poll-loop test with a disconnected session.
+- The hardware smoke used a still screen (41 units/s, 2.3 Mbit/s for Max; 43 units/s, 7.0 Mbit/s for Source). It proves the MFT accepts the rate-control configuration, not that the target average/peak is reached under motion.
+- Live TURN, cross-NAT, and official-client high-preset behavior remain unverified.
