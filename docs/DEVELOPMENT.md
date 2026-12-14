@@ -48,10 +48,15 @@ No `.env` loader exists. Set environment variables in the launching shell. Do no
 | `TS6_UI_DIR` | Standalone bridge asset directory; overrides `--ui`, otherwise uses build-time source-tree `apps/ui/dist` |
 | `--ui <directory>` | Standalone bridge static asset path; set it when relocating the binary |
 | `ALLOW_PRIVATE_TARGETS=1` | Explicit private/loopback destination override in vendored resolver |
+| `MIRAGE_TURN_URL` | Comma-separated `turn:` UDP URLs for stream relay; `turns:` and `?transport=tcp` are not gathered by webrtc-rs 0.21.1 and are refused |
+| `MIRAGE_TURN_USERNAME`, `MIRAGE_TURN_CREDENTIAL` | TURN credentials; both are required when `MIRAGE_TURN_URL` is set. They are never logged or serialized |
+| `MIRAGE_TURN_RELAY_ONLY=1` | Use only the TURN relay for streams; requires a usable TURN URL |
 | `RUST_LOG` | Bridge tracing filter; default `info,ts6_bridge=debug` |
 | `APPDATA` | First choice for identity directory, suffixed with `ts6client` |
 | `XDG_CONFIG_HOME` | Used if APPDATA is absent; suffixed with `ts6client` |
 | `HOME` | Final fallback: `.config/ts6client` below HOME; empty HOME falls back to a relative location |
+
+TURN is optional and off by default. The official client configures no relay itself, but accepts a relay candidate offered by a peer. A TURN provider's bandwidth is billed by the provider; keep the credentials out of tracked files and logs. The current webrtc-rs version gathers only `turn:` URLs over UDP, so a `turns:` or `?transport=tcp` URL validates but produces no relay candidate. `MIRAGE_TURN_RELAY_ONLY=1` maps to the strict relay ICE policy and does not fall back to a direct path.
 
 The default private identity is `identity.json` inside that config directory. CLI `--identity <path>` selects a different file. Protect it with a user-only ACL on Windows. Do not share identities across simultaneous clients; the server can reject clones. Keep protected backups. On malformed JSON the client fails instead of replacing the account.
 

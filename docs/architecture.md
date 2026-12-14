@@ -22,12 +22,12 @@ flowchart LR
 | `ts6-core/src/identity.rs` | Load/create JSON P-256 identity and security counter; the file is an account credential |
 | `ts6-core/src/session.rs` | `Session`, connection/sync, pending item queue, correlated commands, deadlines, duplex polling |
 | `ts6-core/src/state.rs` | Serializable server/channel/client snapshots and channel lookup |
-| `ts6-audio/src/codec.rs` | Opus frames at mono 48 kHz, 20 ms per frame |
+| `ts6-audio/src/codec.rs` | Opus frames at mono 48 kHz, 20 ms per frame; voice target 64–160 kbit/s, capped at 480 bytes per frame |
 | `ts6-audio/src/capture.rs`, `playback.rs` | Device streams on dedicated threads with bounded frame/packet channels |
 | `ts6-audio/src/mixer.rs`, `resample.rs` | Per-peer decoding/jitter handling and linear sample-rate conversion |
 | `ts6-input` | Binding parser, Windows `GetAsyncKeyState` polling, transmit gate |
 | `ts6-bridge` | Axum loopback HTTP/static assets/WebSocket, shared command channel, broadcast events, one session owner |
-| `ts6-stream` | webrtc-rs publisher and viewer peers; exchange SDP and `Signal` values only, never touch the session |
+| `ts6-stream` | webrtc-rs publisher and viewer peers; exchange SDP and `Signal` values only, never touch the session. Optional `turn:` UDP relay; publisher gathers IPv4 and IPv6 candidates, and the bridge viewer binds both wildcards |
 | `ts6-bridge/src/share.rs`, `share_media.rs` | Our own screen share: a pure signaling state machine (`setupstream`, `respondjoinstreamrequest`, `streamsignaling`, `stopstream`) and a worker thread owning the capture and one `ts6-stream` publisher per viewer |
 | `ts6-capture` | Windows Graphics Capture on the capture thread, D3D11 video-processor scaling to NV12, hardware Media Foundation H.264 encoder, bounded unit channel; never touches the session |
 | `ts6-bridge/src/audio.rs` | Bridge audio configuration, counters, optional synthetic tone, PTT orchestration |

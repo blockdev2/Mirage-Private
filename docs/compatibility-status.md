@@ -189,8 +189,9 @@ Stage 3 connects `ts6-capture` and `ts6-stream` to the session through
 No new third-party dependency: `ts6-bridge` gains workspace edges to the two
 crates (the lockfile diff is only those edges). Wire details used, from
 `docs/protocol-ts6-astrum.md` section 2: `setupstream` (`type=2`, `mode=1`,
-`accessibility=1`, `viewer_limit=0`, `audio=0`), `respondjoinstreamrequest`
-with a CRLF-terminated offer, `streamsignaling`, `stopstream reason=1`.
+`accessibility=1`, `viewer_limit=0`, `audio=0|1`, `bitrate=<selected preset>`),
+`respondjoinstreamrequest` with a CRLF-terminated offer, `streamsignaling`,
+`stopstream reason=1`.
 
 | Claim | Status |
 | --- | --- |
@@ -201,8 +202,10 @@ with a CRLF-terminated offer, `streamsignaling`, `stopstream reason=1`.
 | Official TS6 client as viewer (ICE/DTLS, H.264 profile, re-offers) | Not verified; the native viewer already fails against the official client, so expect the same class of problem |
 | Official client H.264 profile | The official client decodes only H.264 High (`profile-level-id=640c1f`); it logs "unsupported format" for Baseline. Our publisher offers `640c1f` and the encoder is asked for High (real capture checked: `profile_idc=100`). Not yet verified end to end in the official client |
 | Official client SDP acceptance | The official client's log shows it never applies our SDP (no `SetRemoteDescription CALL`), in both directions, while Chromium accepts it. Experiment: Chrome-layout SDP in six levels cycled per negotiation (`MIRAGE_SDP_LEVEL` pins one). Verified only against our stack and Chromium; **official client untested**. See the research note |
-| Cross-machine, NAT, STUN | Peers bound to a network address now gather candidates with the three STUN servers the official client uses (`stun:turn.teamspeak.com:3478`, `stun:turn2.teamspeak.com:3478`, `stun:stun.l.google.com:19302`; loopback peers use none). Unit-tested configuration, and the loopback share check still passes with it. Never run across two networks or through a NAT, so whether it connects is unverified. No TURN relay (the official client has none either) |
-| Stream audio | Not implemented (`audio=0`) |
+| `setupstream` bitrate | Announced 3000 kbit/s for every quality before the fix. It now uses the selected preset or custom value, and the hardware encoder asks for peak-constrained VBR (average = preset, ceiling = 1.5×). Unit-tested; watching a high preset from the official client remains unverified |
+| Cross-machine, NAT, STUN | Peers bound to a network address gather candidates with the three STUN servers the official client uses (`stun:turn.teamspeak.com:3478`, `stun:turn2.teamspeak.com:3478`, `stun:stun.l.google.com:19302`; loopback peers use none). Unit-tested configuration, and the loopback share check still passes with it. Never run across two networks or through a NAT, so whether it connects is unverified. An optional TURN relay can be configured with `MIRAGE_TURN_*`; no live TURN test was run |
+| IPv6 viewer | The native viewer now binds `0.0.0.0:0` and `[::]:0`, so the library gathers host candidates in both families. The `ts6-stream` IPv6 loopback test passes; a cross-home IPv6-only path is unverified |
+| Stream audio | Implemented on the stream's Opus stereo track when chosen (`audio=1`); verified Mirage to Mirage on loopback, not yet heard from the official client |
 
 Names recovered from a reference implementation and not confirmed live:
 `notifystreamclientjoined`/`notifystreamclientleft`, and `is_remove` on
