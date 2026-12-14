@@ -447,8 +447,8 @@ async fn add_viewer(bind: IpAddr, viewer: u16) -> Result<(Publisher, String), ()
     let publisher = Publisher::with_turn(bind, crate::turn::from_env())
         .await
         .map_err(|error| {
-        tracing::warn!(viewer, %error, "screen share peer could not start");
-    })?;
+            tracing::warn!(viewer, %error, "screen share peer could not start");
+        })?;
     match publisher.offer().await {
         Ok(sdp) => Ok((publisher, sdp)),
         Err(error) => {

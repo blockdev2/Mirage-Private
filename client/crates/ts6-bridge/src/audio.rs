@@ -223,7 +223,8 @@ impl AudioEngine {
         // Source: synthetic tone when asked, otherwise the real microphone.
         // An unavailable microphone is reported, never silently replaced by a tone.
         if config.tone {
-            if let Some((stop, thread)) = spawn_tone(target, voice_bitrate_bps(config.bitrate_kbps)) {
+            if let Some((stop, thread)) = spawn_tone(target, voice_bitrate_bps(config.bitrate_kbps))
+            {
                 self.tone_stop = stop;
                 self.tone_thread = Some(thread);
                 self.tone = true;

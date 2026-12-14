@@ -13,8 +13,8 @@ use egui::{
 use super::App;
 use crate::protocol::{Command, Device};
 use crate::store::{
-    AvatarError, NoiseLevel, TransmitMode, AVATAR_EXTENSIONS, NICKNAME_MAX_CHARS,
-    VOICE_BITRATES_KBPS, VAD_MAX_DB, VAD_MIN_DB,
+    AvatarError, NoiseLevel, TransmitMode, AVATAR_EXTENSIONS, NICKNAME_MAX_CHARS, VAD_MAX_DB,
+    VAD_MIN_DB, VOICE_BITRATES_KBPS,
 };
 use crate::strings::Strings;
 use crate::theme::{self, icon, Tone};
@@ -711,7 +711,11 @@ impl App {
                     changed_live = true;
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new(t.voice_bitrate_hint).small().color(theme::TEXT_3));
+                ui.label(
+                    RichText::new(t.voice_bitrate_hint)
+                        .small()
+                        .color(theme::TEXT_3),
+                );
                 ui.add_space(8.0);
                 setting_row(ui, t.monitor_title, Some(t.monitor_hint), |ui| {
                     changed_live |=

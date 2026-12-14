@@ -695,10 +695,9 @@ mod tests {
             serde_json::from_str(r#"{"op":"join","channel":"Cofre","password":"abc"}"#).unwrap();
         assert!(matches!(locked, Command::Join { password: Some(p), .. } if p == "abc"));
 
-        let audio: Command = serde_json::from_str(
-            r#"{"op":"audio","tone":true,"ptt":"F13","bitrate_kbps":96}"#,
-        )
-        .unwrap();
+        let audio: Command =
+            serde_json::from_str(r#"{"op":"audio","tone":true,"ptt":"F13","bitrate_kbps":96}"#)
+                .unwrap();
         match audio {
             Command::Audio {
                 tone,

@@ -46,8 +46,7 @@ struct RateControl {
 
 fn rate_control(bitrate_kbps: u32) -> RateControl {
     let mean_bps = bitrate_kbps.saturating_mul(1000);
-    let max_bps =
-        (u64::from(mean_bps) * u64::from(RATE_CONTROL_CEILING_PERCENT) / 100) as u32;
+    let max_bps = (u64::from(mean_bps) * u64::from(RATE_CONTROL_CEILING_PERCENT) / 100) as u32;
     RateControl {
         mean_bps,
         max_bps,
@@ -57,8 +56,11 @@ fn rate_control(bitrate_kbps: u32) -> RateControl {
 
 /// Best effort: an encoder without these codec APIs keeps its own rate control.
 fn apply_rate_control(transform: &IMFTransform, rate: RateControl) -> bool {
-    set_codec_u32(transform, &CODECAPI_AVEncCommonRateControlMode, RATE_CONTROL_MODE)
-        & set_codec_u32(transform, &CODECAPI_AVEncCommonMeanBitRate, rate.mean_bps)
+    set_codec_u32(
+        transform,
+        &CODECAPI_AVEncCommonRateControlMode,
+        RATE_CONTROL_MODE,
+    ) & set_codec_u32(transform, &CODECAPI_AVEncCommonMeanBitRate, rate.mean_bps)
         & set_codec_u32(transform, &CODECAPI_AVEncCommonMaxBitRate, rate.max_bps)
         & set_codec_u32(transform, &CODECAPI_AVEncCommonBufferSize, rate.buffer_bits)
 }

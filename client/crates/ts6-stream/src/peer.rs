@@ -235,10 +235,7 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
 
 /// Like [`configuration`], with an optional TURN relay. Loopback peers still
 /// avoid all external servers, so a local test never depends on a relay.
-pub fn configuration_with_turn(
-    bind: IpAddr,
-    turn: Option<&TurnServer>,
-) -> RTCConfiguration {
+pub fn configuration_with_turn(bind: IpAddr, turn: Option<&TurnServer>) -> RTCConfiguration {
     let mut servers = Vec::new();
     if !bind.is_loopback() {
         servers.push(RTCIceServer {
@@ -708,13 +705,12 @@ mod configuration_tests {
             ..turn.clone()
         };
         let config = configuration_with_turn(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&relay));
-        assert_eq!(
-            config.ice_transport_policy(),
-            RTCIceTransportPolicy::Relay
+        assert_eq!(config.ice_transport_policy(), RTCIceTransportPolicy::Relay);
+        assert!(
+            configuration_with_turn(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(&turn))
+                .ice_servers()
+                .is_empty()
         );
-        assert!(configuration_with_turn(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(&turn))
-            .ice_servers()
-            .is_empty());
         let debug = format!("{turn:?}");
         assert!(!debug.contains("\"user\""));
         assert!(!debug.contains("secret"));

@@ -1046,7 +1046,9 @@ mod chat_tests {
     #[test]
     fn only_a_reconnecting_audio_send_is_transient() {
         assert!(audio_send_is_transient(&tsclientlib::Error::NotConnected));
-        assert!(!audio_send_is_transient(&tsclientlib::Error::ConnectionGone));
+        assert!(!audio_send_is_transient(
+            &tsclientlib::Error::ConnectionGone
+        ));
     }
 
     #[test]
