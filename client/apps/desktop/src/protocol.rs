@@ -310,6 +310,7 @@ pub enum Command {
         output_device: String,
         voice_activation: bool,
         vad_threshold: f32,
+        bitrate_kbps: u32,
         noise_suppression: u8,
         monitor: bool,
     },
@@ -397,6 +398,25 @@ mod tests {
             result,
             BridgeEvent::AdminResult { rows, error: None, .. } if rows[0]["name"] == "Server Admin"
         ));
+    }
+
+    #[test]
+    fn audio_command_carries_the_voice_bitrate() {
+        let command = serde_json::to_value(Command::Audio {
+            enabled: true,
+            tone: false,
+            ptt: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            voice_activation: true,
+            vad_threshold: -42.0,
+            bitrate_kbps: 128,
+            noise_suppression: 1,
+            monitor: false,
+        })
+        .unwrap();
+        assert_eq!(command["op"], "audio");
+        assert_eq!(command["bitrate_kbps"], 128);
     }
 
     #[test]

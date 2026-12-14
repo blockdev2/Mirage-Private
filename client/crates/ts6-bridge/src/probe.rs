@@ -39,7 +39,10 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     // alive for the whole run so the channel is never seen as closed.
     let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (tone_stop, tone_thread) = if options.tone {
-        match crate::audio::spawn_tone(mic_tx.clone()) {
+        match crate::audio::spawn_tone(
+            mic_tx.clone(),
+            crate::audio::voice_bitrate_bps(crate::audio::VOICE_BITRATE_DEFAULT_KBPS),
+        ) {
             Some((stop, thread)) => (stop, Some(thread)),
             None => {
                 println!("probe: could not start the tone producer");

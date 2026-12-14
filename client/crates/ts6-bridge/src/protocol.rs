@@ -198,6 +198,9 @@ pub enum Command {
         /// Voice activation threshold in dBFS.
         #[serde(default)]
         vad_threshold: Option<f32>,
+        /// Opus target for the microphone, in kbit/s (clamped to 64..=160).
+        #[serde(default)]
+        bitrate_kbps: Option<u32>,
         /// Noise suppression: 0 off, 1 standard, 2 strong.
         #[serde(default)]
         noise_suppression: Option<u8>,
@@ -692,15 +695,31 @@ mod tests {
             serde_json::from_str(r#"{"op":"join","channel":"Cofre","password":"abc"}"#).unwrap();
         assert!(matches!(locked, Command::Join { password: Some(p), .. } if p == "abc"));
 
-        let audio: Command =
-            serde_json::from_str(r#"{"op":"audio","tone":true,"ptt":"F13"}"#).unwrap();
+        let audio: Command = serde_json::from_str(
+            r#"{"op":"audio","tone":true,"ptt":"F13","bitrate_kbps":96}"#,
+        )
+        .unwrap();
         match audio {
-            Command::Audio { tone, ptt, .. } => {
+            Command::Audio {
+                tone,
+                ptt,
+                bitrate_kbps,
+                ..
+            } => {
                 assert_eq!(tone, Some(true));
                 assert_eq!(ptt.as_deref(), Some("F13"));
+                assert_eq!(bitrate_kbps, Some(96));
             }
             other => panic!("unexpected: {other:?}"),
         }
+        let defaults: Command = serde_json::from_str(r#"{"op":"audio"}"#).unwrap();
+        assert!(matches!(
+            defaults,
+            Command::Audio {
+                bitrate_kbps: None,
+                ..
+            }
+        ));
     }
 
     #[test]

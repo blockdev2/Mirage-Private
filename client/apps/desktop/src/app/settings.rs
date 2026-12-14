@@ -13,8 +13,8 @@ use egui::{
 use super::App;
 use crate::protocol::{Command, Device};
 use crate::store::{
-    AvatarError, NoiseLevel, TransmitMode, AVATAR_EXTENSIONS, NICKNAME_MAX_CHARS, VAD_MAX_DB,
-    VAD_MIN_DB,
+    AvatarError, NoiseLevel, TransmitMode, AVATAR_EXTENSIONS, NICKNAME_MAX_CHARS,
+    VOICE_BITRATES_KBPS, VAD_MAX_DB, VAD_MIN_DB,
 };
 use crate::strings::Strings;
 use crate::theme::{self, icon, Tone};
@@ -699,6 +699,19 @@ impl App {
                 noise_choices(ui, t, &mut audio.noise);
                 // Applies live as well: no microphone restart.
                 changed_live |= audio.noise != before;
+                ui.add_space(14.0);
+                sub_heading(ui, t.voice_bitrate_title);
+                let labels = ["64 kbps", "96 kbps", "128 kbps", "160 kbps"];
+                let selected = VOICE_BITRATES_KBPS
+                    .iter()
+                    .position(|kbps| *kbps == audio.bitrate_kbps)
+                    .unwrap_or(0);
+                if let Some(index) = segmented(ui, &labels, selected) {
+                    audio.bitrate_kbps = VOICE_BITRATES_KBPS[index];
+                    changed_live = true;
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new(t.voice_bitrate_hint).small().color(theme::TEXT_3));
                 ui.add_space(8.0);
                 setting_row(ui, t.monitor_title, Some(t.monitor_hint), |ui| {
                     changed_live |=

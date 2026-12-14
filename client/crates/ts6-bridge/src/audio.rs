@@ -18,11 +18,21 @@ const SPEAKING_HOLD: Duration = Duration::from_millis(300);
 const STATS_INTERVAL: Duration = Duration::from_millis(80);
 /// Captured frames allowed to wait for the network loop (20 ms each).
 const MIC_QUEUE_FRAMES: usize = 4;
-/// The voice's Opus bitrate. Fixed: 64 kbit/s is clear speech, and higher
-/// bitrates only make the voice packets bigger (a TeamSpeak voice packet holds
-/// at most `ts6_audio::VOICE_MAX_PAYLOAD` bytes). Sound quality that is worth
-/// choosing belongs to the screen share, whose sound has its own setting.
-pub const VOICE_BITRATE: i32 = 64_000;
+/// Voice bitrates offered by the desktop, in kbit/s.
+pub const VOICE_BITRATES_KBPS: [u32; 4] = [64, 96, 128, 160];
+/// 64 kbit/s is clear speech; 160 kbit/s still fits one TeamSpeak voice packet
+/// (a 20 ms frame averages 400 bytes, below `ts6_audio::VOICE_MAX_PAYLOAD`).
+pub const VOICE_BITRATE_DEFAULT_KBPS: u32 = 64;
+
+/// Clamps a requested voice bitrate to what one voice packet can carry.
+pub fn voice_bitrate_kbps(kbps: u32) -> u32 {
+    kbps.clamp(VOICE_BITRATES_KBPS[0], *VOICE_BITRATES_KBPS.last().unwrap())
+}
+
+/// The Opus encoder target for the microphone, in bits per second.
+pub fn voice_bitrate_bps(kbps: u32) -> i32 {
+    (voice_bitrate_kbps(kbps) * 1000) as i32
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioConfig {
@@ -36,6 +46,8 @@ pub struct AudioConfig {
     pub voice_activation: bool,
     pub threshold_db: f32,
     pub noise_suppression: ts6_audio::denoise::NoiseSuppression,
+    /// Microphone Opus target, in kbit/s (see `voice_bitrate_kbps`).
+    pub bitrate_kbps: u32,
     /// Play our own processed microphone back locally.
     pub monitor: bool,
 }
@@ -51,6 +63,7 @@ impl Default for AudioConfig {
             voice_activation: true,
             threshold_db: ts6_audio::vad::DEFAULT_THRESHOLD_DB,
             noise_suppression: ts6_audio::denoise::NoiseSuppression::Standard,
+            bitrate_kbps: VOICE_BITRATE_DEFAULT_KBPS,
             monitor: false,
         }
     }
@@ -210,7 +223,7 @@ impl AudioEngine {
         // Source: synthetic tone when asked, otherwise the real microphone.
         // An unavailable microphone is reported, never silently replaced by a tone.
         if config.tone {
-            if let Some((stop, thread)) = spawn_tone(target) {
+            if let Some((stop, thread)) = spawn_tone(target, voice_bitrate_bps(config.bitrate_kbps)) {
                 self.tone_stop = stop;
                 self.tone_thread = Some(thread);
                 self.tone = true;
@@ -219,7 +232,7 @@ impl AudioEngine {
             match ts6_audio::start_capture(
                 ts6_audio::CaptureConfig {
                     device: config.input_device.clone(),
-                    bitrate: VOICE_BITRATE,
+                    bitrate: voice_bitrate_bps(config.bitrate_kbps),
                     // Push-to-talk gates downstream; otherwise voice activation
                     // decides, unless continuous transmission was chosen.
                     voice_activation: self.ptt.is_none() && config.voice_activation,
@@ -373,13 +386,14 @@ pub struct Counters {
 /// Spawn the synthetic tone generator; returns its stop flag and thread handle.
 pub(crate) fn spawn_tone(
     sink: tokio::sync::mpsc::Sender<Vec<u8>>,
+    bitrate_bps: i32,
 ) -> Option<(Option<Arc<AtomicBool>>, std::thread::JoinHandle<()>)> {
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = stop.clone();
     let thread = std::thread::Builder::new()
         .name("ts6-bridge-tone".into())
         .spawn(move || {
-            let mut encoder = match ts6_audio::VoiceEncoder::new(64_000) {
+            let mut encoder = match ts6_audio::VoiceEncoder::new(bitrate_bps) {
                 Ok(encoder) => encoder,
                 Err(error) => {
                     tracing::error!(%error, "cannot create the tone encoder");
@@ -430,6 +444,17 @@ pub fn device_lists() -> crate::protocol::DeviceLists {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn voice_bitrate_is_bounded_and_converted() {
+        assert_eq!(voice_bitrate_kbps(0), 64);
+        assert_eq!(voice_bitrate_kbps(64), 64);
+        assert_eq!(voice_bitrate_kbps(96), 96);
+        assert_eq!(voice_bitrate_kbps(160), 160);
+        assert_eq!(voice_bitrate_kbps(320), 160);
+        assert_eq!(voice_bitrate_bps(160), 160_000);
+        assert_eq!(AudioConfig::default().bitrate_kbps, 64);
+    }
 
     #[test]
     fn a_cue_before_playback_waits_for_it() {

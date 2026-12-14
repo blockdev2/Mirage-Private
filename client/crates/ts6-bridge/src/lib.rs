@@ -1492,6 +1492,7 @@ async fn apply_command(
             output_device,
             voice_activation,
             vad_threshold,
+            bitrate_kbps,
             noise_suppression,
             monitor,
         } => {
@@ -1506,6 +1507,9 @@ async fn apply_command(
             }
             if let Some(threshold) = vad_threshold.filter(|t| t.is_finite()) {
                 config.threshold_db = threshold.clamp(-80.0, 0.0);
+            }
+            if let Some(kbps) = bitrate_kbps {
+                config.bitrate_kbps = audio::voice_bitrate_kbps(kbps);
             }
             if let Some(enabled) = enabled {
                 config.enabled = enabled;

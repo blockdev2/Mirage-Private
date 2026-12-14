@@ -242,6 +242,19 @@ pub const DEFAULT_VAD_DB: f32 = -42.0;
 pub const VAD_MIN_DB: f32 = -70.0;
 pub const VAD_MAX_DB: f32 = -10.0;
 
+/// Voice bitrates offered in the settings, in kbit/s. The bridge clamps to the
+/// same 64..=160 range; above 160 kbit/s a 20 ms frame no longer fits one
+/// TeamSpeak voice packet.
+pub const VOICE_BITRATES_KBPS: [u32; 4] = [64, 96, 128, 160];
+pub const VOICE_BITRATE_DEFAULT_KBPS: u32 = 64;
+
+fn nearest_voice_bitrate(kbps: u32) -> u32 {
+    VOICE_BITRATES_KBPS
+        .into_iter()
+        .min_by_key(|choice| choice.abs_diff(kbps))
+        .unwrap_or(VOICE_BITRATE_DEFAULT_KBPS)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
@@ -252,6 +265,8 @@ pub struct AudioSettings {
     pub ptt: String,
     pub input_device: String,
     pub output_device: String,
+    /// Microphone Opus target, in kbit/s (one of `VOICE_BITRATES_KBPS`).
+    pub bitrate_kbps: u32,
     /// Not saved: hearing yourself is a quick check, never a startup surprise.
     #[serde(skip)]
     pub monitor: bool,
@@ -267,6 +282,7 @@ impl Default for AudioSettings {
             ptt: String::new(),
             input_device: String::new(),
             output_device: String::new(),
+            bitrate_kbps: VOICE_BITRATE_DEFAULT_KBPS,
             monitor: false,
         }
     }
@@ -447,6 +463,7 @@ impl Store {
         } else {
             DEFAULT_VAD_DB
         };
+        self.data.audio.bitrate_kbps = nearest_voice_bitrate(self.data.audio.bitrate_kbps);
         self.data
             .volumes
             .retain(|uid, volume| !uid.is_empty() && volume.is_finite());
@@ -1015,6 +1032,29 @@ mod tests {
         assert_eq!(reopened.data.history[0].last_used, 42);
         assert!(reopened.active_profile_id().is_some());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn voice_bitrate_defaults_and_survives_a_restart() {
+        let path = temp_file();
+        {
+            let mut store = Store::open_at(Some(path.clone()));
+            assert_eq!(store.data.audio.bitrate_kbps, VOICE_BITRATE_DEFAULT_KBPS);
+            store.data.audio.bitrate_kbps = 128;
+            store.save();
+        }
+        let reopened = Store::open_at(Some(path.clone()));
+        assert_eq!(reopened.data.audio.bitrate_kbps, 128);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn old_settings_get_the_default_voice_bitrate_and_bad_values_snap() {
+        let data: Data = serde_json::from_str(r#"{"audio":{}}"#).unwrap();
+        assert_eq!(data.audio.bitrate_kbps, VOICE_BITRATE_DEFAULT_KBPS);
+        assert_eq!(nearest_voice_bitrate(0), 64);
+        assert_eq!(nearest_voice_bitrate(100), 96);
+        assert_eq!(nearest_voice_bitrate(320), 160);
     }
 
     #[test]

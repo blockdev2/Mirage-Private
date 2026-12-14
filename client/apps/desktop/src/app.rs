@@ -838,6 +838,7 @@ impl App {
             output_device: audio.output_device.clone(),
             voice_activation: audio.mode == TransmitMode::VoiceActivation,
             vad_threshold: audio.threshold_db,
+            bitrate_kbps: audio.bitrate_kbps,
             noise_suppression: audio.noise.level(),
             monitor: audio.monitor,
         });

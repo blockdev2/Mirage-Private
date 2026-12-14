@@ -239,6 +239,28 @@ mod tests {
     }
 
     #[test]
+    fn every_offered_voice_bitrate_fits_one_packet() {
+        for bitrate in [64_000, 96_000, 128_000, 160_000] {
+            let mut encoder = VoiceEncoder::new(bitrate).expect("encoder");
+            let mut seed = 1u32;
+            for _ in 0..50 {
+                let frame: Vec<f32> = (0..FRAME_SAMPLES)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (seed >> 8) as f32 / (1u32 << 24) as f32 * 1.8 - 0.9
+                    })
+                    .collect();
+                let encoded = encoder.encode(&frame).expect("encode");
+                assert!(
+                    encoded.len() <= VOICE_MAX_PAYLOAD,
+                    "{bitrate} bit/s produced {} bytes",
+                    encoded.len()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn stream_sound_is_stereo_and_round_trips() {
         let mut encoder = SoundEncoder::new(128_000).expect("encoder");
         let mut decoder = Decoder::new(SampleRate::Hz48000, Channels::Stereo).unwrap();
