@@ -132,6 +132,7 @@ struct RowSpec<'a> {
 
 struct RowOutcome {
     clicked: bool,
+    double_clicked: bool,
     action: Option<RowAction>,
 }
 
@@ -149,6 +150,7 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
     ui.push_id(&spec.id, |ui| {
         let mut outcome = RowOutcome {
             clicked: false,
+            double_clicked: false,
             action: None,
         };
         let height = if spec.compact { 52.0 } else { 64.0 };
@@ -333,7 +335,8 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
                 }
             });
         }
-        outcome.clicked = response.clicked() && outcome.action.is_none();
+        outcome.double_clicked = response.double_clicked() && outcome.action.is_none();
+        outcome.clicked = response.clicked() && !outcome.double_clicked && outcome.action.is_none();
         outcome
     })
     .inner
@@ -747,7 +750,9 @@ impl App {
             menu_label: t.more_options,
         };
         let outcome = list_row(ui, &spec);
-        if outcome.clicked {
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &favorite.address, &favorite.name);
+        } else if outcome.clicked {
             self.select_server(&favorite.address);
             self.section = Section::Home;
         }
@@ -788,7 +793,9 @@ impl App {
             menu_label: t.more_options,
         };
         let outcome = list_row(ui, &spec);
-        if outcome.clicked {
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &server.address, &server.name);
+        } else if outcome.clicked {
             self.toggle_cached_server(&server.address);
         }
         if let Some(action) = outcome.action {
@@ -1671,7 +1678,9 @@ impl App {
             menu_label: t.more_options,
         };
         let outcome = list_row(ui, &spec);
-        if outcome.clicked {
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &entry.address, &name);
+        } else if outcome.clicked {
             self.select_server(&entry.address);
         }
         if let Some(action) = outcome.action {
