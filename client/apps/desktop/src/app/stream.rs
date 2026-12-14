@@ -299,7 +299,7 @@ impl App {
             .unwrap_or_default();
         let own = self.watching_self();
         let own_picture = if own {
-            self.share_previews.own_share(ui.ctx(), self.share_source)
+            self.stream_previews.own_share(ui.ctx(), self.share_source)
         } else {
             None
         };

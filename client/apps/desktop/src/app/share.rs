@@ -56,7 +56,7 @@ pub(super) const DEFAULT_QUALITY: usize = 1;
 
 /// Longest window title shown, in characters; the rest is cut with an ellipsis.
 const WINDOW_TITLE_MAX: usize = 44;
-/// Previews are taken again this often while they are on screen.
+/// Picker thumbnails are taken again this often while they are on screen.
 const PREVIEW_EVERY: Duration = Duration::from_secs(2);
 /// Preview pictures are at most this big (they are drawn smaller).
 const PREVIEW_SIZE: (u32, u32) = (384, 216);
@@ -86,16 +86,28 @@ impl Default for Previews {
     }
 }
 
-/// What our own share shows: big enough for the stage, about 5 per second.
-/// It is a copy of the screen, not the encoded stream (no decoder needed).
-const SELF_VIEW_EVERY: Duration = Duration::from_millis(200);
-const SELF_VIEW_SIZE: (u32, u32) = (1280, 720);
+/// The share panel's live preview: twice its width, about 15 per second. It is
+/// a copy of the screen, not the encoded stream (no decoder needed).
+const PANEL_PREVIEW_EVERY: Duration = Duration::from_millis(66);
+const PANEL_PREVIEW_SIZE: (u32, u32) = (640, 360);
+/// The stage can be much wider, so it keeps more detail and a lower rate.
+const STAGE_PREVIEW_EVERY: Duration = Duration::from_millis(100);
+const STAGE_PREVIEW_SIZE: (u32, u32) = (960, 540);
 
 impl Previews {
     pub(super) fn live() -> Self {
         Self {
-            every: SELF_VIEW_EVERY,
-            size: SELF_VIEW_SIZE,
+            every: PANEL_PREVIEW_EVERY,
+            size: PANEL_PREVIEW_SIZE,
+            ..Self::default()
+        }
+    }
+
+    /// The stage's own-share view: sharper than the small panel preview.
+    pub(super) fn stage() -> Self {
+        Self {
+            every: STAGE_PREVIEW_EVERY,
+            size: STAGE_PREVIEW_SIZE,
             ..Self::default()
         }
     }

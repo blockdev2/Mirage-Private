@@ -1,4 +1,5 @@
-//! Small still pictures of a monitor or a window, for the share picker.
+//! Small still pictures of a monitor or a window, for the share picker and
+//! the live preview.
 //!
 //! GDI is enough here: one scaled copy per source, no encoder, no capture
 //! session, and the picture never leaves this process.
@@ -6,8 +7,8 @@
 use crate::config::CaptureSource;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
+    GetMonitorInfoW, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -101,9 +102,7 @@ unsafe fn copy_scaled(
     // SAFETY: see the caller; every object made here is freed below.
     unsafe {
         {
-            let source = CreateCompatibleDC(Some(screen));
             let target = CreateCompatibleDC(Some(screen));
-            let source_bitmap = CreateCompatibleBitmap(screen, full.0 as i32, full.1 as i32);
             let info = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -121,58 +120,69 @@ unsafe fn copy_scaled(
                 CreateDIBSection(Some(target), &info, DIB_RGB_COLORS, &mut bits, None, 0).ok();
             let mut picture = None;
             if let Some(target_bitmap) = target_bitmap {
-                let old_source = SelectObject(source, HGDIOBJ(source_bitmap.0));
                 let old_target = SelectObject(target, HGDIOBJ(target_bitmap.0));
-                let copied = match window {
-                    Some(hwnd) => {
-                        PrintWindow(hwnd, source, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
-                            .as_bool()
-                    }
-                    None => BitBlt(
-                        source,
-                        0,
-                        0,
-                        full.0 as i32,
-                        full.1 as i32,
-                        Some(screen),
-                        rect.left,
-                        rect.top,
-                        SRCCOPY,
-                    )
-                    .is_ok(),
-                };
-                if copied {
-                    SetStretchBltMode(target, HALFTONE);
-                    let scaled = StretchBlt(
+                // HALFTONE filters while scaling; better for text and previews.
+                SetStretchBltMode(target, HALFTONE);
+                let scaled = match window {
+                    // The screen can be stretched straight into the small
+                    // bitmap, skipping a full-size copy just to shrink it.
+                    None => StretchBlt(
                         target,
                         0,
                         0,
                         width as i32,
                         height as i32,
-                        Some(source),
-                        0,
-                        0,
+                        Some(screen),
+                        rect.left,
+                        rect.top,
                         full.0 as i32,
                         full.1 as i32,
                         SRCCOPY,
                     )
-                    .as_bool();
-                    if scaled && !bits.is_null() {
-                        let len = (width * height * 4) as usize;
-                        let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
-                        picture = Some(Thumbnail {
-                            width,
-                            height,
-                            rgba: bgra_to_rgba(bgra),
-                        });
+                    .as_bool(),
+                    // A window is painted at its own size first; only then can
+                    // it be scaled down.
+                    Some(hwnd) => {
+                        let source = CreateCompatibleDC(Some(screen));
+                        let source_bitmap =
+                            CreateCompatibleBitmap(screen, full.0 as i32, full.1 as i32);
+                        let old_source = SelectObject(source, HGDIOBJ(source_bitmap.0));
+                        let printed =
+                            PrintWindow(hwnd, source, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
+                                .as_bool();
+                        let scaled = printed
+                            && StretchBlt(
+                                target,
+                                0,
+                                0,
+                                width as i32,
+                                height as i32,
+                                Some(source),
+                                0,
+                                0,
+                                full.0 as i32,
+                                full.1 as i32,
+                                SRCCOPY,
+                            )
+                            .as_bool();
+                        SelectObject(source, old_source);
+                        let _ = DeleteObject(HGDIOBJ(source_bitmap.0));
+                        let _ = DeleteDC(source);
+                        scaled
                     }
+                };
+                if scaled && !bits.is_null() {
+                    let len = (width * height * 4) as usize;
+                    let bgra = std::slice::from_raw_parts(bits.cast::<u8>(), len);
+                    picture = Some(Thumbnail {
+                        width,
+                        height,
+                        rgba: bgra_to_rgba(bgra),
+                    });
                 }
-                SelectObject(source, old_source);
                 SelectObject(target, old_target);
                 let _ = DeleteObject(HGDIOBJ(target_bitmap.0));
             }
-            let _ = DeleteObject(HGDIOBJ(source_bitmap.0));
-            let _ = DeleteDC(source);
             let _ = DeleteDC(target);
             picture
         }

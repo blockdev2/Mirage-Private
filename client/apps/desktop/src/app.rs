@@ -305,6 +305,8 @@ pub struct App {
     share_source_title: String,
     /// Preview of our own running share, for the panel of the share button.
     share_previews: share::Previews,
+    /// Preview of our own running share on the stage (sharper and slower).
+    stream_previews: share::Previews,
     /// Index into `share::QUALITIES` for the next share (not saved).
     share_quality: usize,
     /// Send the computer's sound with the next share (not saved).
@@ -441,6 +443,7 @@ impl App {
             share_restart: None,
             share_source_title: String::new(),
             share_previews: share::Previews::live(),
+            stream_previews: share::Previews::stage(),
             share_quality,
             share_audio,
             share_custom,
