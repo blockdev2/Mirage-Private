@@ -92,6 +92,9 @@ pub struct ShareRegistry {
     own: u16,
     /// The share sends the computer's sound in our voice (`audio=1`).
     audio: bool,
+    /// The quality chosen when the share started; `setupstream` announces its
+    /// bitrate so the server and viewers see the selected ceiling.
+    quality: Quality,
     phase: Phase,
     /// Remote candidates applied so far, by viewer.
     viewers: HashMap<u16, usize>,
@@ -154,6 +157,7 @@ impl ShareRegistry {
         }
         self.own = own;
         self.audio = audio;
+        self.quality = quality;
         self.phase = Phase::Capturing { since: now };
         vec![
             Action::Worker(ShareCommand::Start { source, quality }),
@@ -184,7 +188,8 @@ impl ShareRegistry {
                         ("type", "2".to_owned()),
                         (
                             "bitrate",
-                            ts6_capture::CaptureConfig::default()
+                            self.quality
+                                .apply(ts6_capture::CaptureConfig::default())
                                 .bitrate_kbps
                                 .to_string(),
                         ),
@@ -356,6 +361,7 @@ impl ShareRegistry {
 
     fn clear(&mut self) {
         self.phase = Phase::Idle;
+        self.quality = Quality::default();
         self.viewers.clear();
         self.connected.clear();
     }
@@ -485,6 +491,25 @@ mod tests {
             &event(&format!("notifyjoinstreamrequest id=s clid={viewer}")),
             now,
         )
+    }
+
+    #[test]
+    fn setupstream_announces_the_selected_bitrate() {
+        let now = Instant::now();
+        for (quality, expected) in [
+            (Quality::Light, "1500"),
+            (Quality::Standard, "3000"),
+            (Quality::High, "6000"),
+            (Quality::Max, "9000"),
+            (Quality::Source, "20000"),
+            (Quality::custom(1080, 60, 12_000), "12000"),
+        ] {
+            let mut r = ShareRegistry::default();
+            r.start(OWN, CaptureSource::Monitor(None), quality, false, now);
+            let actions = r.on_worker(ShareEvent::CaptureReady, now);
+            let setup = sends(&actions, "setupstream");
+            assert_eq!(arg(setup[0], "bitrate"), expected, "{}", quality.name());
+        }
     }
 
     #[test]
