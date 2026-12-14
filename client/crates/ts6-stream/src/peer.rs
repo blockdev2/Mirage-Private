@@ -6,7 +6,7 @@
 
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use rtc::interceptor::Registry;
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
@@ -218,11 +218,42 @@ pub struct TurnServer {
 impl std::fmt::Debug for TurnServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TurnServer")
-            .field("urls", &self.urls)
+            .field("url_count", &self.urls.len())
             .field("username", &"<redacted>")
             .field("credential", &"<redacted>")
             .field("relay_only", &self.relay_only)
             .finish()
+    }
+}
+
+impl TurnServer {
+    /// Checks every URL with the WebRTC ICE parser and accepts only `turn:`
+    /// over UDP. A caller that ignores the error can still fail when the peer
+    /// is built; the bridge loader drops an invalid relay instead.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.urls.is_empty(), "no TURN URL");
+        let server = RTCIceServer {
+            urls: self.urls.clone(),
+            username: self.username.clone(),
+            credential: self.credential.clone(),
+        };
+        let urls = server
+            .urls()
+            .map_err(|error| anyhow!("invalid TURN URL: {error}"))?;
+        ensure!(urls.len() == self.urls.len(), "invalid TURN URL");
+        for url in urls {
+            ensure!(
+                url.scheme == rtc::ice::url::SchemeType::Turn,
+                "only turn: is supported"
+            );
+            ensure!(
+                url.proto == rtc::ice::url::ProtoType::Udp,
+                "only UDP TURN is supported"
+            );
+            ensure!(!url.host.is_empty(), "TURN host is empty");
+            ensure!(url.port != 0, "TURN port is zero");
+        }
+        Ok(())
     }
 }
 
@@ -254,7 +285,7 @@ pub fn configuration_with_turn(bind: IpAddr, turn: Option<&TurnServer>) -> RTCCo
     if !servers.is_empty() {
         builder = builder.with_ice_servers(servers);
     }
-    if !bind.is_loopback() && turn.is_some_and(|turn| turn.relay_only) {
+    if !bind.is_loopback() && turn.is_some_and(|turn| turn.relay_only && !turn.urls.is_empty()) {
         builder = builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
     }
     builder.build()
@@ -714,6 +745,20 @@ mod configuration_tests {
         let debug = format!("{turn:?}");
         assert!(!debug.contains("\"user\""));
         assert!(!debug.contains("secret"));
+        assert!(!debug.contains("relay.example.com"));
+
+        // An empty TURN list must not select relay-only: validation would fail.
+        let empty = TurnServer {
+            urls: Vec::new(),
+            relay_only: true,
+            ..turn.clone()
+        };
+        let config = configuration_with_turn(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&empty));
+        assert_eq!(config.ice_servers().len(), 1, "STUN only");
+        assert_eq!(
+            config.ice_transport_policy(),
+            RTCIceTransportPolicy::Unspecified
+        );
     }
 }
 

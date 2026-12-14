@@ -56,7 +56,7 @@ No `.env` loader exists. Set environment variables in the launching shell. Do no
 | `XDG_CONFIG_HOME` | Used if APPDATA is absent; suffixed with `ts6client` |
 | `HOME` | Final fallback: `.config/ts6client` below HOME; empty HOME falls back to a relative location |
 
-TURN is optional and off by default. The official client configures no relay itself, but accepts a relay candidate offered by a peer. A TURN provider's bandwidth is billed by the provider; keep the credentials out of tracked files and logs. The current webrtc-rs version gathers only `turn:` URLs over UDP, so a `turns:` or `?transport=tcp` URL validates but produces no relay candidate. `MIRAGE_TURN_RELAY_ONLY=1` maps to the strict relay ICE policy and does not fall back to a direct path.
+TURN is optional and off by default. The official client configures no relay itself, but accepts a relay candidate offered by a peer. A TURN provider's bandwidth is billed by the provider; keep the credentials out of tracked files and logs. The bridge loader refuses `turns:`, `?transport=tcp`, embedded credentials and malformed URLs, then falls back to the direct path. A direct `TurnServer` caller must call `validate()`: the current webrtc-rs version accepts some of those URLs but gathers no relay candidate from them. `MIRAGE_TURN_RELAY_ONLY=1` maps to the strict relay ICE policy and does not fall back to a direct path.
 
 The default private identity is `identity.json` inside that config directory. CLI `--identity <path>` selects a different file. Protect it with a user-only ACL on Windows. Do not share identities across simultaneous clients; the server can reject clones. Keep protected backups. On malformed JSON the client fails instead of replacing the account.
 
