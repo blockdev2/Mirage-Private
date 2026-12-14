@@ -22,7 +22,7 @@ pub struct DeviceLists {
     pub outputs: Vec<Device>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelInfo {
     pub id: u64,
     pub parent: u64,
@@ -35,7 +35,7 @@ pub struct ChannelInfo {
     pub has_password: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientInfo {
     pub id: u16,
     pub channel_id: u64,
@@ -64,7 +64,7 @@ pub struct ClientInfo {
     pub db_id: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerInfo {
     pub name: String,
     pub version: String,
@@ -75,7 +75,7 @@ pub struct ServerInfo {
     pub icon_id: u32,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub own_client_id: u16,
     pub own_uid: Option<String>,

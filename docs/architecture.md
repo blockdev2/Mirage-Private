@@ -80,3 +80,16 @@ server by the native client; private and server-wide messages are not saved. `ch
 takes a `scope` (channel, server, private) and the events carry `scope` and `peer_id`;
 the browser frontend renders channel messages only and ignores the others. Poke
 messages are only logged. See [channel chat](channel-chat.md) for verification limits.
+
+## Saved servers
+
+The native client keeps the last state snapshot of up to 50 joined servers in
+`profiles.json`, keyed by normalized address: server metadata, channels and
+clients, with defensive caps on the cached tree. The connected server updates
+this cache on every state event and the session stays live when the user returns
+to the home screen. The file is written on disconnect and on exit. Offline rows
+render the cached tree read-only; channel transcripts already kept for the
+server are readable, while private and server-wide messages are never saved.
+Only one session is live at a time, so saved servers show last-known state;
+removing one also removes its history entry and transcripts. The browser
+frontend has no saved-server list.

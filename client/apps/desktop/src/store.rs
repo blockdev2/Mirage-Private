@@ -22,6 +22,11 @@ pub fn nickname_ok(nickname: &str) -> bool {
 }
 /// Oldest history entries beyond this count are dropped.
 pub const MAX_HISTORY: usize = 50;
+/// Most servers kept with their last known tree.
+pub const MAX_SAVED_SERVERS: usize = 50;
+/// Defensive bounds for a cached tree, so a huge server cannot bloat the file.
+pub const MAX_SAVED_CHANNELS: usize = 2_000;
+pub const MAX_SAVED_CLIENTS: usize = 4_000;
 const FILE_NAME: &str = "profiles.json";
 
 /// Seconds since the Unix epoch.
@@ -272,6 +277,17 @@ impl Default for AudioSettings {
     }
 }
 
+/// A server the user has joined, with the last tree seen while connected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedServer {
+    /// Normalized server address (`host:port`).
+    pub address: String,
+    pub name: String,
+    /// Unix seconds of the last state we saw.
+    pub last_seen: u64,
+    pub snapshot: crate::protocol::Snapshot,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Data {
@@ -281,6 +297,8 @@ pub struct Data {
     pub last_profile: Option<String>,
     pub favorites: Vec<Favorite>,
     pub history: Vec<HistoryEntry>,
+    /// Every server that produced a state snapshot, newest first.
+    pub saved_servers: Vec<SavedServer>,
     pub audio: AudioSettings,
     /// Playback volume per TeamSpeak user (unique id), 1.0 = 100%.
     pub volumes: std::collections::HashMap<String, f32>,
@@ -441,6 +459,25 @@ impl Store {
             .history
             .sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
         self.data.history.truncate(MAX_HISTORY);
+        self.data.saved_servers.retain_mut(|server| {
+            let key = normalize_address(&server.address);
+            if validate_address(&key).is_err() {
+                return false;
+            }
+            server.name = name_or_address(&server.name, &key);
+            server.address = key;
+            server.snapshot.channels.truncate(MAX_SAVED_CHANNELS);
+            server.snapshot.clients.truncate(MAX_SAVED_CLIENTS);
+            true
+        });
+        self.data
+            .saved_servers
+            .sort_by_key(|server| std::cmp::Reverse(server.last_seen));
+        let mut cached = std::collections::HashSet::new();
+        self.data
+            .saved_servers
+            .retain(|server| cached.insert(server.address.clone()));
+        self.data.saved_servers.truncate(MAX_SAVED_SERVERS);
         let threshold = self.data.audio.threshold_db;
         self.data.audio.threshold_db = if threshold.is_finite() {
             threshold.clamp(VAD_MIN_DB, VAD_MAX_DB)
@@ -672,10 +709,63 @@ impl Store {
     }
 
     /// Clears the connection history and the kept conversations. Favorites
-    /// are kept.
+    /// and saved servers are kept.
     pub fn clear_history(&mut self) {
         self.data.history.clear();
         self.data.transcripts.clear();
+    }
+
+    // Saved servers --------------------------------------------------------------
+
+    /// Stores the last tree seen on a server, newest first. Returns whether the
+    /// address was valid enough to keep; callers persist this on disconnect.
+    pub fn remember_server(
+        &mut self,
+        address: &str,
+        name: &str,
+        snapshot: &crate::protocol::Snapshot,
+        last_seen: u64,
+    ) -> bool {
+        let key = normalize_address(address);
+        if validate_address(&key).is_err() {
+            return false;
+        }
+        let mut snapshot = snapshot.clone();
+        snapshot.channels.truncate(MAX_SAVED_CHANNELS);
+        snapshot.clients.truncate(MAX_SAVED_CLIENTS);
+        self.data
+            .saved_servers
+            .retain(|server| server.address != key);
+        self.data.saved_servers.insert(
+            0,
+            SavedServer {
+                address: key.clone(),
+                name: name_or_address(name, &key),
+                last_seen,
+                snapshot,
+            },
+        );
+        self.data.saved_servers.truncate(MAX_SAVED_SERVERS);
+        true
+    }
+
+    pub fn saved_server(&self, address: &str) -> Option<&SavedServer> {
+        let key = normalize_address(address);
+        self.data
+            .saved_servers
+            .iter()
+            .find(|server| server.address == key)
+    }
+
+    /// Forgetting a saved server also forgets its history and conversations.
+    pub fn remove_saved_server(&mut self, address: &str) -> bool {
+        let key = normalize_address(address);
+        let before = self.data.saved_servers.len();
+        self.data
+            .saved_servers
+            .retain(|server| server.address != key);
+        self.remove_history(address);
+        before != self.data.saved_servers.len()
     }
 
     // Chat transcripts -----------------------------------------------------------
@@ -754,6 +844,27 @@ fn name_or_address(name: &str, address: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cached_snapshot(name: &str) -> crate::protocol::Snapshot {
+        crate::protocol::Snapshot {
+            server: crate::protocol::ServerInfo {
+                name: name.into(),
+                ..Default::default()
+            },
+            channels: vec![crate::protocol::ChannelInfo {
+                id: 1,
+                name: "Sala".into(),
+                ..Default::default()
+            }],
+            clients: vec![crate::protocol::ClientInfo {
+                id: 1,
+                channel_id: 1,
+                name: "Ana".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
 
     fn encode(image: &image::RgbaImage, format: image::ImageFormat, path: &std::path::Path) {
         image::DynamicImage::ImageRgba8(image.clone())
@@ -1015,6 +1126,120 @@ mod tests {
         assert_eq!(reopened.data.history[0].last_used, 42);
         assert!(reopened.active_profile_id().is_some());
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn saved_servers_survive_a_restart_and_update_in_place() {
+        let path = temp_file();
+        {
+            let mut store = Store::open_at(Some(path.clone()));
+            assert!(store.remember_server(
+                "Voz.Exemplo.com:9987",
+                "Primeiro",
+                &cached_snapshot("Primeiro"),
+                10
+            ));
+            assert!(!store.remember_server("tem espaco", "Ruim", &cached_snapshot("Ruim"), 11));
+            store.save();
+        }
+        {
+            let mut store = Store::open_at(Some(path.clone()));
+            let server = store.saved_server("voz.exemplo.com").expect("saved");
+            assert_eq!(server.name, "Primeiro");
+            assert_eq!(server.snapshot.channels[0].name, "Sala");
+            assert!(store.remember_server(
+                "voz.exemplo.com",
+                "Segundo",
+                &cached_snapshot("Segundo"),
+                20
+            ));
+            store.save();
+        }
+        let reopened = Store::open_at(Some(path.clone()));
+        assert_eq!(reopened.data.saved_servers.len(), 1);
+        assert_eq!(reopened.data.saved_servers[0].name, "Segundo");
+        assert_eq!(reopened.data.saved_servers[0].last_seen, 20);
+        assert_eq!(
+            reopened.data.saved_servers[0].snapshot.server.name,
+            "Segundo"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn saved_servers_are_capped_newest_first() {
+        let mut store = Store::open_at(None);
+        for index in 0..(MAX_SAVED_SERVERS + 5) {
+            assert!(store.remember_server(
+                &format!("s{index}.com"),
+                "S",
+                &cached_snapshot("S"),
+                index as u64
+            ));
+        }
+        assert_eq!(store.data.saved_servers.len(), MAX_SAVED_SERVERS);
+        assert_eq!(
+            store.data.saved_servers[0].address,
+            format!("s{}.com", MAX_SAVED_SERVERS + 4)
+        );
+        assert!(store.saved_server("s0.com").is_none());
+    }
+
+    #[test]
+    fn saved_servers_are_normalized_and_deduplicated_on_load() {
+        let path = temp_file();
+        {
+            let mut store = Store::open_at(Some(path.clone()));
+            store.data.saved_servers = vec![
+                SavedServer {
+                    address: "A.Example.com".into(),
+                    name: "Antigo".into(),
+                    last_seen: 1,
+                    snapshot: cached_snapshot("Antigo"),
+                },
+                SavedServer {
+                    address: "a.example.com:9987".into(),
+                    name: "Novo".into(),
+                    last_seen: 2,
+                    snapshot: cached_snapshot("Novo"),
+                },
+                SavedServer {
+                    address: "tem espaco".into(),
+                    name: "Ruim".into(),
+                    last_seen: 3,
+                    snapshot: cached_snapshot("Ruim"),
+                },
+            ];
+            store.save();
+        }
+        let reopened = Store::open_at(Some(path.clone()));
+        assert_eq!(reopened.data.saved_servers.len(), 1);
+        assert_eq!(reopened.data.saved_servers[0].address, "a.example.com");
+        assert_eq!(reopened.data.saved_servers[0].name, "Novo");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn old_files_without_saved_servers_still_load() {
+        let path = temp_file();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"favorites": [], "profiles": []}"#).unwrap();
+        let store = Store::open_at(Some(path.clone()));
+        assert!(store.data.saved_servers.is_empty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn removing_a_saved_server_removes_its_chat() {
+        let mut store = Store::open_at(None);
+        store.save_transcripts(
+            "a.com",
+            std::collections::HashMap::from([(1, vec![saved("oi")])]),
+        );
+        assert!(store.remember_server("a.com", "A", &cached_snapshot("A"), 1));
+        assert!(store.remove_saved_server("a.com"));
+        assert!(store.saved_server("a.com").is_none());
+        assert!(store.transcripts_for("a.com").is_empty());
     }
 
     #[test]

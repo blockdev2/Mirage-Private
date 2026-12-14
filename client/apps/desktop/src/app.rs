@@ -99,6 +99,15 @@ struct ImageViewer {
     offset: egui::Vec2,
 }
 
+/// Read-only channel history opened from a saved server's cached tree.
+struct CachedChat {
+    address: String,
+    server: String,
+    channel: u64,
+    channel_name: String,
+    messages: Vec<crate::store::SavedMessage>,
+}
+
 /// Longest away message, in bytes (the bridge refuses more than 80).
 const AWAY_MESSAGE_MAX: usize = 80;
 
@@ -310,6 +319,12 @@ pub struct App {
     open_channels: HashMap<u64, bool>,
     /// Whether the connected server shows its channels in the sidebar.
     server_open: bool,
+    /// Address of the saved server whose cached tree is expanded, if any.
+    cached_open: Option<String>,
+    /// Expand overrides of the cached tree; cleared when another server opens.
+    cached_open_channels: HashMap<u64, bool>,
+    /// Read-only channel history opened from a cached tree.
+    cached_chat: Option<CachedChat>,
 
     // Settings window and diagnostics.
     show_settings: bool,
@@ -432,6 +447,9 @@ impl App {
             connect_started: None,
             open_channels: HashMap::new(),
             server_open: true,
+            cached_open: None,
+            cached_open_channels: HashMap::new(),
+            cached_chat: None,
             show_settings: false,
             show_addresses: false,
             address_focused: false,
@@ -518,6 +536,17 @@ impl App {
                     if self.reconnect.is_none() {
                         self.session_password = None;
                     }
+                    if let (Some(address), Some(snapshot)) =
+                        (self.session_address.clone(), self.snapshot.clone())
+                    {
+                        self.store.remember_server(
+                            &address,
+                            &snapshot.server.name,
+                            &snapshot,
+                            crate::store::now_secs(),
+                        );
+                        self.store.save();
+                    }
                     self.snapshot = None;
                     self.audio = None;
                     self.watching = None;
@@ -566,6 +595,11 @@ impl App {
                         .or_else(|| self.store.active_profile_id());
                     self.session_address = self.pending.as_ref().map(|p| p.address.clone());
                     self.finish_connection(&snapshot.server.name);
+                    // A live session takes over the sidebar; cached views would
+                    // otherwise sit next to the same server's live state.
+                    self.cached_open = None;
+                    self.cached_open_channels.clear();
+                    self.cached_chat = None;
                     if let Some(address) = self.session_address.clone() {
                         for (channel, saved) in self.store.transcripts_for(&address) {
                             self.chat.restore(channel, saved);
@@ -587,6 +621,19 @@ impl App {
                             channel: id.to_string(),
                             password: None,
                         });
+                    }
+                }
+                if let Some(address) = self.session_address.clone() {
+                    self.store.remember_server(
+                        &address,
+                        &snapshot.server.name,
+                        &snapshot,
+                        crate::store::now_secs(),
+                    );
+                    // The first view is also the moment the server joins the
+                    // list; persist it now so it survives a crash as well.
+                    if self.snapshot.is_none() {
+                        self.store.save();
                     }
                 }
                 self.snapshot = Some(snapshot);
@@ -901,6 +948,17 @@ impl eframe::App for App {
     /// most one second so a stuck bridge cannot hold the window open.
     fn on_exit(&mut self) {
         crate::tray::remove();
+        if let (Some(address), Some(snapshot)) =
+            (self.session_address.clone(), self.snapshot.clone())
+        {
+            self.store.remember_server(
+                &address,
+                &snapshot.server.name,
+                &snapshot,
+                crate::store::now_secs(),
+            );
+        }
+        self.store.save();
         if !self.status.connected {
             return;
         }
@@ -1015,6 +1073,7 @@ impl eframe::App for App {
 
         self.ensure_profile_dialog();
         self.dialogs(&ctx);
+        self.cached_chat_window(&ctx);
         self.update_housekeeping(&ctx);
         self.settings_window(&ctx);
         self.image_viewer_window(&ctx);
@@ -2245,6 +2304,83 @@ impl App {
             0.0
         };
         CHAT_MIN_HEIGHT.max(40.0 + HISTORY_MIN_HEIGHT + 8.0 + notice + self.composer_height)
+    }
+
+    /// Read-only history of a saved channel, opened from a cached tree.
+    fn cached_chat_window(&mut self, ctx: &egui::Context) {
+        let Some(chat) = self.cached_chat.take() else {
+            return;
+        };
+        let t = self.t;
+        let mut open = true;
+        let mut connect = false;
+        let title = format!("{} · {}", chat.channel_name, chat.server);
+        egui::Window::new(title)
+            .id(egui::Id::unique("cached-chat-window"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(t.cached_chat_hint)
+                        .small()
+                        .color(theme::TEXT_3),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cached-chat-history")
+                    .show(ui, |ui| {
+                        if chat.messages.is_empty() {
+                            ui.label(RichText::new(t.cached_chat_empty).color(theme::TEXT_2));
+                            return;
+                        }
+                        for message in &chat.messages {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:02}:{:02}",
+                                        message.hour, message.minute
+                                    ))
+                                    .small()
+                                    .color(theme::TEXT_3),
+                                );
+                                let author = if message.mine {
+                                    t.you.to_string()
+                                } else if message.author.is_empty() {
+                                    "?".to_string()
+                                } else {
+                                    message.author.clone()
+                                };
+                                let ink = if message.mine {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT
+                                };
+                                ui.label(RichText::new(author).strong().color(ink));
+                            });
+                            ui.label(RichText::new(message.text.as_str()).color(theme::TEXT_2));
+                            ui.add_space(8.0);
+                        }
+                    });
+                ui.separator();
+                let connect_clicked = ui
+                    .add_enabled_ui(self.can_connect(), |ui| {
+                        theme::button(ui, t.connect, None, Tone::Primary, 140.0).clicked()
+                    })
+                    .inner;
+                if connect_clicked {
+                    connect = true;
+                }
+            });
+        if connect {
+            self.select_server(&chat.address);
+            self.start_connect(&chat.address);
+            return;
+        }
+        if open {
+            self.cached_chat = Some(chat);
+        }
     }
 
     fn chat_section(&mut self, ui: &mut egui::Ui, channel_id: Option<u64>, channel_name: &str) {

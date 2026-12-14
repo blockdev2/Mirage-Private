@@ -43,6 +43,8 @@ pub struct Strings {
     pub time_hours: &'static str,
     pub time_yesterday: &'static str,
     pub time_days: &'static str,
+    pub person_one: &'static str,
+    pub people_other: &'static str,
 
     // Quick connect.
     pub use_saved_profile: &'static str,
@@ -123,6 +125,7 @@ pub struct Strings {
     pub menu_add_favorite: &'static str,
     pub menu_remove_favorite: &'static str,
     pub menu_remove_history: &'static str,
+    pub menu_remove_server: &'static str,
     pub favorite_add_title: &'static str,
     pub favorite_edit_title: &'static str,
     pub favorite_name: &'static str,
@@ -178,6 +181,9 @@ pub struct Strings {
     pub chat_no_answer: &'static str,
     pub chat_rejected: &'static str,
     pub chat_offline: &'static str,
+    pub cached_chat_empty: &'static str,
+    pub cached_chat_hint: &'static str,
+    pub saved_state_hint: &'static str,
     pub chat_too_long: &'static str,
     pub chat_scope_server: &'static str,
     pub chat_scope_private: &'static str,
@@ -431,6 +437,15 @@ impl Strings {
         format!("{}: {when}", self.last_access_prefix)
     }
 
+    /// "1 pessoa" / "3 pessoas", from the cached member count.
+    pub fn people(&self, count: usize) -> String {
+        if count == 1 {
+            self.person_one.to_string()
+        } else {
+            self.people_other.replace("{n}", &count.to_string())
+        }
+    }
+
     /// Friendly text for the connection errors we recognise; anything else
     /// is shown as the server reported it.
     pub fn connect_error(&self, raw: &str) -> String {
@@ -531,6 +546,8 @@ pub const PT: Strings = Strings {
     time_hours: "há {n} h",
     time_yesterday: "ontem",
     time_days: "há {n} dias",
+    person_one: "1 pessoa",
+    people_other: "{n} pessoas",
 
     use_saved_profile: "Usar o perfil salvo",
     server_address: "Endereço do servidor",
@@ -614,6 +631,7 @@ pub const PT: Strings = Strings {
     menu_add_favorite: "Adicionar aos favoritos",
     menu_remove_favorite: "Remover dos favoritos",
     menu_remove_history: "Remover do histórico",
+    menu_remove_server: "Remover servidor",
     favorite_add_title: "Adicionar servidor",
     favorite_edit_title: "Editar favorito",
     favorite_name: "Nome",
@@ -667,6 +685,9 @@ pub const PT: Strings = Strings {
     chat_no_answer: "O servidor não respondeu. A mensagem pode não ter chegado.",
     chat_rejected: "O servidor recusou a mensagem.",
     chat_offline: "Sem conexão com o servidor.",
+    cached_chat_empty: "Nenhuma mensagem salva neste canal.",
+    cached_chat_hint: "Histórico local. Conecte para receber novas mensagens.",
+    saved_state_hint: "Último estado salvo. Conecte para atualizar.",
     chat_too_long: "Mensagem longa demais. O limite é de 1024 bytes.",
     chat_scope_server: "servidor",
     chat_scope_private: "privado",
