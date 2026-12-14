@@ -12,7 +12,8 @@ mod sdp;
 mod signal;
 
 pub use peer::{
-    candidate_mid, configuration, udp_addrs, usable_host_address, Publisher, Viewer, STUN_SERVERS,
+    candidate_mid, configuration, configuration_with_turn, udp_addrs, usable_host_address,
+    Publisher, TurnServer, Viewer, STUN_SERVERS,
 };
 pub use runtime::{media_runtime, owned_media_runtime, SOCKET_BUFFER};
 pub use sdp::{next_level, shape, MAX_LEVEL};

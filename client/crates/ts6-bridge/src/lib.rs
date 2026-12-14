@@ -16,6 +16,7 @@ mod share;
 pub mod share_media;
 pub mod stream_media;
 mod streams;
+mod turn;
 
 /// Chat attachment parsing, shared with the native frontend.
 pub use ts6_core::attachments;

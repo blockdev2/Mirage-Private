@@ -319,14 +319,20 @@ async fn start(
         keyframe,
         runtime: Arc::clone(&runtime),
     });
+    let turn = crate::turn::from_env();
     let peer = PeerConnectionBuilder::new()
-        .with_configuration(ts6_stream::configuration(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
+        .with_configuration(ts6_stream::configuration_with_turn(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            turn.as_ref(),
+        ))
         .with_media_engine(engine)
         .with_interceptor_registry(registry)
         .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
         .with_runtime(runtime)
-        // Same as 0.2.2: the per-interface list broke watching official clients.
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        // Both wildcards: the library gives one socket per usable interface in
+        // each family. The per-interface list broke official-client watching;
+        // the wildcard form is the one its own tests use.
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string(), "[::]:0".to_string()])
         .build()
         .await
         .map_err(|_| FailReason::Network)?;

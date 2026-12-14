@@ -444,7 +444,9 @@ async fn next_unit(source: &mut Option<Source>) -> Option<Pumped> {
 }
 
 async fn add_viewer(bind: IpAddr, viewer: u16) -> Result<(Publisher, String), ()> {
-    let publisher = Publisher::new(bind).await.map_err(|error| {
+    let publisher = Publisher::with_turn(bind, crate::turn::from_env())
+        .await
+        .map_err(|error| {
         tracing::warn!(viewer, %error, "screen share peer could not start");
     })?;
     match publisher.offer().await {

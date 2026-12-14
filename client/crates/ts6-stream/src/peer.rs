@@ -15,7 +15,7 @@ use rtc::peer_connection::configuration::media_engine::{
     MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS,
 };
 use rtc::peer_connection::configuration::{
-    RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
+    RTCConfiguration, RTCConfigurationBuilder, RTCIceServer, RTCIceTransportPolicy,
 };
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
@@ -202,16 +202,63 @@ pub const STUN_SERVERS: [&str; 3] = [
     "stun:stun.l.google.com:19302",
 ];
 
+/// A TURN relay for peers that cannot connect directly. The official client
+/// configures none itself, but accepts a relay candidate from a peer.
+#[derive(Clone)]
+pub struct TurnServer {
+    /// `turn:` URLs with UDP transport. `turns:` and TCP are not gathered by
+    /// webrtc-rs 0.21.1, so callers must filter them out.
+    pub urls: Vec<String>,
+    pub username: String,
+    pub credential: String,
+    /// Use only the relay candidate, never a direct path.
+    pub relay_only: bool,
+}
+
+impl std::fmt::Debug for TurnServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnServer")
+            .field("urls", &self.urls)
+            .field("username", &"<redacted>")
+            .field("credential", &"<redacted>")
+            .field("relay_only", &self.relay_only)
+            .finish()
+    }
+}
+
 /// The peer configuration for peers bound to `bind`. A peer bound to loopback
 /// talks only to this machine, so it gets no STUN servers (and no network
 /// traffic or delay while gathering candidates).
 pub fn configuration(bind: IpAddr) -> RTCConfiguration {
-    let mut builder = RTCConfigurationBuilder::new();
+    configuration_with_turn(bind, None)
+}
+
+/// Like [`configuration`], with an optional TURN relay. Loopback peers still
+/// avoid all external servers, so a local test never depends on a relay.
+pub fn configuration_with_turn(
+    bind: IpAddr,
+    turn: Option<&TurnServer>,
+) -> RTCConfiguration {
+    let mut servers = Vec::new();
     if !bind.is_loopback() {
-        builder = builder.with_ice_servers(vec![RTCIceServer {
+        servers.push(RTCIceServer {
             urls: STUN_SERVERS.map(String::from).to_vec(),
             ..Default::default()
-        }]);
+        });
+        if let Some(turn) = turn.filter(|turn| !turn.urls.is_empty()) {
+            servers.push(RTCIceServer {
+                urls: turn.urls.clone(),
+                username: turn.username.clone(),
+                credential: turn.credential.clone(),
+            });
+        }
+    }
+    let mut builder = RTCConfigurationBuilder::new();
+    if !servers.is_empty() {
+        builder = builder.with_ice_servers(servers);
+    }
+    if !bind.is_loopback() && turn.is_some_and(|turn| turn.relay_only) {
+        builder = builder.with_ice_transport_policy(RTCIceTransportPolicy::Relay);
     }
     builder.build()
 }
@@ -260,13 +307,14 @@ async fn connect(
     bind: IpAddr,
     media: MediaEngine,
     shared: Shared,
+    turn: Option<TurnServer>,
 ) -> Result<Arc<dyn PeerConnection>> {
     let mut media = media;
     let registry = register_default_interceptors(Registry::new(), &mut media)
         .map_err(|_| anyhow!("cannot register interceptors"))?;
     let runtime = media_runtime().ok_or_else(|| anyhow!("no async runtime available"))?;
     let connection = PeerConnectionBuilder::new()
-        .with_configuration(configuration(bind))
+        .with_configuration(configuration_with_turn(bind, turn.as_ref()))
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(shared))
@@ -298,6 +346,11 @@ pub struct Publisher {
 
 impl Publisher {
     pub async fn new(bind: IpAddr) -> Result<Self> {
+        Self::with_turn(bind, None).await
+    }
+
+    /// A publisher that can also gather a TURN relay candidate.
+    pub async fn with_turn(bind: IpAddr, turn: Option<TurnServer>) -> Result<Self> {
         let mut media = MediaEngine::default();
         media
             .register_codec(h264(), RtpCodecKind::Video)
@@ -312,7 +365,7 @@ impl Publisher {
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
         };
-        let connection = connect(bind, media, shared).await?;
+        let connection = connect(bind, media, shared, turn).await?;
         let ssrc = rand_ssrc();
         let track = Arc::new(
             TrackLocalStaticSample::new(
@@ -529,6 +582,11 @@ pub struct Viewer {
 
 impl Viewer {
     pub async fn new(bind: IpAddr) -> Result<Self> {
+        Self::with_turn(bind, None).await
+    }
+
+    /// A viewer that can also gather a TURN relay candidate.
+    pub async fn with_turn(bind: IpAddr, turn: Option<TurnServer>) -> Result<Self> {
         let mut media = MediaEngine::default();
         media
             .register_codec(h264(), RtpCodecKind::Video)
@@ -541,7 +599,7 @@ impl Viewer {
             packets: Arc::clone(&packets),
         };
         Ok(Self {
-            connection: connect(bind, media, shared).await?,
+            connection: connect(bind, media, shared, turn).await?,
             remote: Remote::default(),
             signals,
             packets,
@@ -623,6 +681,43 @@ mod configuration_tests {
         // A TURN URL would fail here for lack of credentials; STUN needs none.
         assert!(servers[0].urls().is_ok());
         assert!(servers[0].urls.iter().all(|url| url.starts_with("stun:")));
+    }
+
+    #[test]
+    fn a_turn_peer_adds_credentials_and_can_be_relay_only() {
+        let turn = TurnServer {
+            urls: vec!["turn:relay.example.com:3478?transport=udp".into()],
+            username: "user".into(),
+            credential: "secret".into(),
+            relay_only: false,
+        };
+        let config = configuration_with_turn(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&turn));
+        let servers = config.ice_servers();
+        assert_eq!(servers.len(), 2, "STUN plus TURN");
+        assert_eq!(servers[1].urls, turn.urls);
+        assert_eq!(servers[1].username, "user");
+        assert_eq!(servers[1].credential, "secret");
+        assert!(servers[1].urls().is_ok());
+        assert_eq!(
+            config.ice_transport_policy(),
+            RTCIceTransportPolicy::Unspecified
+        );
+
+        let relay = TurnServer {
+            relay_only: true,
+            ..turn.clone()
+        };
+        let config = configuration_with_turn(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Some(&relay));
+        assert_eq!(
+            config.ice_transport_policy(),
+            RTCIceTransportPolicy::Relay
+        );
+        assert!(configuration_with_turn(IpAddr::V4(Ipv4Addr::LOCALHOST), Some(&turn))
+            .ice_servers()
+            .is_empty());
+        let debug = format!("{turn:?}");
+        assert!(!debug.contains("\"user\""));
+        assert!(!debug.contains("secret"));
     }
 }
 
