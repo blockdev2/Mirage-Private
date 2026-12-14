@@ -550,6 +550,14 @@ impl App {
                         );
                         self.store.save();
                     }
+                    // The live row disappears with the session; keep the
+                    // server's tree open with its last known channels and people.
+                    if self.server_open {
+                        if let Some(address) = self.session_address.as_deref() {
+                            self.cached_open = Some(crate::store::normalize_address(address));
+                            self.cached_open_channels = self.open_channels.clone();
+                        }
+                    }
                     self.snapshot = None;
                     self.audio = None;
                     self.watching = None;
