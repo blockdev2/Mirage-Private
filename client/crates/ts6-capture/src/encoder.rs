@@ -34,23 +34,25 @@ const GOP_SECONDS: u32 = 2;
 const H264_PROFILE_HIGH: u32 = 100;
 /// Peak-constrained VBR: the preset is the average, with a real ceiling.
 const RATE_CONTROL_MODE: u32 = eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32;
-/// The ceiling above the requested average, also used as the VBV buffer.
+/// The ceiling above the requested average.
 const RATE_CONTROL_CEILING_PERCENT: u32 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RateControl {
     mean_bps: u32,
     max_bps: u32,
-    buffer_bits: u32,
+    /// H.264 HRD buffer in bytes (one second at the mean rate).
+    buffer_bytes: u32,
 }
 
 fn rate_control(bitrate_kbps: u32) -> RateControl {
     let mean_bps = bitrate_kbps.saturating_mul(1000);
-    let max_bps = (u64::from(mean_bps) * u64::from(RATE_CONTROL_CEILING_PERCENT) / 100) as u32;
+    let max_bps = (u64::from(mean_bps) * u64::from(RATE_CONTROL_CEILING_PERCENT) / 100)
+        .min(u64::from(u32::MAX)) as u32;
     RateControl {
         mean_bps,
         max_bps,
-        buffer_bits: mean_bps,
+        buffer_bytes: (mean_bps / 8).max(1),
     }
 }
 
@@ -62,7 +64,11 @@ fn apply_rate_control(transform: &IMFTransform, rate: RateControl) -> bool {
         RATE_CONTROL_MODE,
     ) & set_codec_u32(transform, &CODECAPI_AVEncCommonMeanBitRate, rate.mean_bps)
         & set_codec_u32(transform, &CODECAPI_AVEncCommonMaxBitRate, rate.max_bps)
-        & set_codec_u32(transform, &CODECAPI_AVEncCommonBufferSize, rate.buffer_bits)
+        & set_codec_u32(
+            transform,
+            &CODECAPI_AVEncCommonBufferSize,
+            rate.buffer_bytes,
+        )
 }
 
 /// COM and Media Foundation for the current thread; drop it last.
@@ -676,8 +682,14 @@ mod gpu_tests {
             let rate = rate_control(kbps);
             assert_eq!(rate.mean_bps, mean);
             assert_eq!(rate.max_bps, mean * 3 / 2);
-            assert_eq!(rate.buffer_bits, mean);
+            // H.264 HRD buffer is in bytes, one second at the mean rate.
+            assert_eq!(rate.buffer_bytes, mean / 8);
         }
+        assert_eq!(rate_control(3_000).buffer_bytes, 375_000);
+        let huge = rate_control(u32::MAX);
+        assert_eq!(huge.mean_bps, u32::MAX);
+        assert_eq!(huge.max_bps, u32::MAX, "the ceiling must not wrap");
+        assert_eq!(huge.buffer_bytes, u32::MAX / 8);
     }
 
     #[test]
