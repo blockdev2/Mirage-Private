@@ -32,6 +32,36 @@ const INPUT_WAIT: Duration = Duration::from_millis(250);
 const GOP_SECONDS: u32 = 2;
 /// `eAVEncH264VProfile_High`.
 const H264_PROFILE_HIGH: u32 = 100;
+/// Peak-constrained VBR: the preset is the average, with a real ceiling.
+const RATE_CONTROL_MODE: u32 = eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32;
+/// The ceiling above the requested average, also used as the VBV buffer.
+const RATE_CONTROL_CEILING_PERCENT: u32 = 150;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RateControl {
+    mean_bps: u32,
+    max_bps: u32,
+    buffer_bits: u32,
+}
+
+fn rate_control(bitrate_kbps: u32) -> RateControl {
+    let mean_bps = bitrate_kbps.saturating_mul(1000);
+    let max_bps =
+        (u64::from(mean_bps) * u64::from(RATE_CONTROL_CEILING_PERCENT) / 100) as u32;
+    RateControl {
+        mean_bps,
+        max_bps,
+        buffer_bits: mean_bps,
+    }
+}
+
+/// Best effort: an encoder without these codec APIs keeps its own rate control.
+fn apply_rate_control(transform: &IMFTransform, rate: RateControl) -> bool {
+    set_codec_u32(transform, &CODECAPI_AVEncCommonRateControlMode, RATE_CONTROL_MODE)
+        & set_codec_u32(transform, &CODECAPI_AVEncCommonMeanBitRate, rate.mean_bps)
+        & set_codec_u32(transform, &CODECAPI_AVEncCommonMaxBitRate, rate.max_bps)
+        & set_codec_u32(transform, &CODECAPI_AVEncCommonBufferSize, rate.buffer_bits)
+}
 
 /// COM and Media Foundation for the current thread; drop it last.
 pub struct MfRuntime;
@@ -309,6 +339,7 @@ pub struct H264Encoder {
     _manager: IMFDXGIDeviceManager,
     events: Option<IMFMediaEventGenerator>,
     frame_100ns: i64,
+    rate_control: RateControl,
     /// Async: `NeedInput` events not yet answered.
     need_input: u32,
     queued: VecDeque<(Vec<u8>, i64)>,
@@ -445,6 +476,8 @@ impl H264Encoder {
         // SAFETY: plain type negotiation on the live transform.
         unsafe {
             let offer = self.transform.GetOutputAvailableType(0, 0)?;
+            let _ = offer.SetUINT32(&MF_MT_AVG_BITRATE, self.rate_control.mean_bps);
+            let _ = apply_rate_control(&self.transform, self.rate_control);
             self.transform.SetOutputType(0, &offer, 0)?;
         }
         Ok(())
@@ -522,6 +555,7 @@ fn device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager> {
 struct Configured {
     transform: IMFTransform,
     events: Option<IMFMediaEventGenerator>,
+    rate_control: RateControl,
 }
 
 impl Configured {
@@ -533,6 +567,7 @@ impl Configured {
             _manager: manager,
             events: self.events,
             frame_100ns: 10_000_000 / i64::from(fps),
+            rate_control: self.rate_control,
             need_input: 0,
             queued: VecDeque::new(),
             header,
@@ -571,6 +606,8 @@ fn configure(
         set_codec_bool(&transform, &CODECAPI_AVLowLatencyMode, true);
         set_codec_u32(&transform, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         set_codec_u32(&transform, &CODECAPI_AVEncMPVGOPSize, fps * GOP_SECONDS);
+        let rate_control = rate_control(bitrate_kbps);
+        apply_rate_control(&transform, rate_control);
 
         let output = media_type(&MFVideoFormat_H264, size, fps)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
@@ -613,13 +650,38 @@ fn configure(
         } else {
             None
         };
-        Ok(Configured { transform, events })
+        Ok(Configured {
+            transform,
+            events,
+            rate_control,
+        })
     }
 }
 
 #[cfg(test)]
 mod gpu_tests {
-    use super::keep_matching;
+    use super::{keep_matching, rate_control, RATE_CONTROL_MODE};
+
+    #[test]
+    fn rate_control_uses_the_preset_and_caps_above_it() {
+        for (kbps, mean) in [
+            (1_500, 1_500_000),
+            (3_000, 3_000_000),
+            (6_000, 6_000_000),
+            (20_000, 20_000_000),
+            (50_000, 50_000_000),
+        ] {
+            let rate = rate_control(kbps);
+            assert_eq!(rate.mean_bps, mean);
+            assert_eq!(rate.max_bps, mean * 3 / 2);
+            assert_eq!(rate.buffer_bits, mean);
+        }
+    }
+
+    #[test]
+    fn rate_control_is_peak_constrained_vbr() {
+        assert_eq!(RATE_CONTROL_MODE, 1);
+    }
 
     #[test]
     fn keeps_only_the_capture_gpus_encoder() {
