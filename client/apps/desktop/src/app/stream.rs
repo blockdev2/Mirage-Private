@@ -59,11 +59,22 @@ pub(super) fn install_waker(ctx: &egui::Context) {
 const STRIP_HEIGHT: f32 = 96.0;
 const STRIP_GAP: f32 = 12.0;
 
-/// The stage gets the whole room when focused; otherwise it leaves the strip
-/// and its gap for the participant cards.
+/// The stage height for the room. Focus moves the strip's height into the
+/// stage, so the block above the controls keeps its height and the chat does
+/// not move, even when the room is shorter than the strip plus a minimum stage.
 fn stage_height(room: f32, focus: bool) -> f32 {
-    let strip = if focus { 0.0 } else { STRIP_HEIGHT + STRIP_GAP };
-    (room - strip).max(STRIP_HEIGHT)
+    let strip = STRIP_HEIGHT + STRIP_GAP;
+    let normal = (room - strip).max(STRIP_HEIGHT);
+    if focus {
+        normal + strip
+    } else {
+        normal
+    }
+}
+
+/// The focus button only exists in the main window, outside fullscreen.
+fn focus_control_visible(popped: bool, fullscreen: bool) -> bool {
+    !popped && !fullscreen
 }
 
 impl App {
@@ -154,7 +165,8 @@ impl App {
         }
     }
 
-    /// The stream above a strip of small participant cards.
+    /// The stream above a strip of small participant cards; focus hides the
+    /// strip and gives its room to the stage.
     pub(super) fn watching_area(
         &mut self,
         ui: &mut egui::Ui,
@@ -328,6 +340,17 @@ impl App {
             }
         };
         let stage = picture.unwrap_or(stage);
+        let fullscreen = watching.fullscreen;
+        let popped = watching.popped;
+        let controls_width = if focus_control_visible(popped, fullscreen) {
+            260.0
+        } else {
+            216.0
+        };
+        let bar = Rect::from_min_size(
+            stage.right_bottom() - vec2(8.0 + controls_width, 8.0 + 40.0),
+            vec2(controls_width, 40.0),
+        );
         let painter = ui.painter().with_clip_rect(stage);
         if picture.is_none() {
             painter.rect_filled(stage, CornerRadius::same(8), Color32::from_rgb(8, 9, 11));
@@ -384,14 +407,12 @@ impl App {
         if watching.fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             toggle_fullscreen = true;
         }
-        let fullscreen = watching.fullscreen;
-
         // Like a video player: the overlay shows while the pointer moves over the
         // stage (or something is pressed) and fades out after a short idle.
         const IDLE_HIDE: f64 = 2.5;
         let idle_id = ui.scope_id().with("stream-idle");
         let now = ui.input(|i| i.time);
-        let over = ui.rect_contains_pointer(stage);
+        let over = ui.rect_contains_pointer(stage) || ui.rect_contains_pointer(bar);
         if over && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()) {
             ui.data_mut(|d| d.insert_temp(idle_id, now));
         }
@@ -446,7 +467,6 @@ impl App {
             self.stop_watching();
             return;
         }
-        let popped = watching.popped;
         let pop = close.translate(vec2(-44.0, 0.0));
         painter.rect(
             pop,
@@ -476,11 +496,6 @@ impl App {
 
         // Volume, mute, focus and fullscreen, bottom-right.
         let sink = stream_audio();
-        let controls_width = if popped || fullscreen { 216.0 } else { 260.0 };
-        let bar = Rect::from_min_size(
-            stage.right_bottom() - vec2(8.0 + controls_width, 8.0 + 40.0),
-            vec2(controls_width, 40.0),
-        );
         painter.rect(
             bar,
             CornerRadius::same(8),
@@ -523,7 +538,7 @@ impl App {
             .response
             .on_hover_text(t.stream_volume);
         });
-        if !popped && !fullscreen {
+        if focus_control_visible(popped, fullscreen) {
             let label = if watching.focus {
                 t.stream_focus_exit
             } else {
@@ -534,6 +549,7 @@ impl App {
                 .clicked()
             {
                 watching.focus = !watching.focus;
+                ui.ctx().request_repaint();
             }
         }
         let label = if fullscreen {
@@ -561,10 +577,11 @@ impl App {
 /// A screen outline with an up chevron to expand the stream, down to restore.
 fn focus_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-    let ink = if active {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    let hot = response.hovered() || response.has_focus();
+    let ink = if active && !hot {
         theme::ACCENT
-    } else if response.hovered() || response.has_focus() {
+    } else if hot {
         Color32::WHITE
     } else {
         theme::TEXT_3
@@ -592,7 +609,7 @@ fn focus_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response 
     if response.has_focus() {
         theme::focus_ring(painter, rect);
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Four corner brackets: pointing outward to enter fullscreen, inward to leave.
@@ -641,12 +658,28 @@ mod tests {
     fn focus_gives_the_participant_strip_to_the_stage() {
         assert_eq!(stage_height(500.0, false), 392.0);
         assert_eq!(stage_height(500.0, true), 500.0);
-        assert_eq!(stage_height(80.0, true), STRIP_HEIGHT);
+        for room in [80.0, 100.0, 200.0, 204.0, 300.0, 500.0] {
+            assert_eq!(
+                stage_height(room, false) + STRIP_HEIGHT + STRIP_GAP,
+                stage_height(room, true),
+                "focus must keep the block above the controls at the same height for {room}"
+            );
+        }
+        assert_eq!(stage_height(80.0, true), 204.0);
     }
 
     #[test]
-    fn focus_labels_are_distinct() {
-        assert_ne!(PT.stream_focus_enter, PT.stream_focus_exit);
+    fn the_focus_button_is_hidden_in_fullscreen_and_popout() {
+        assert!(focus_control_visible(false, false));
+        assert!(!focus_control_visible(true, false));
+        assert!(!focus_control_visible(false, true));
+        assert!(!focus_control_visible(true, true));
+    }
+
+    #[test]
+    fn focus_labels_are_distinct_and_in_portuguese() {
+        assert_eq!(PT.stream_focus_enter, "Expandir transmissão");
+        assert_eq!(PT.stream_focus_exit, "Mostrar participantes");
     }
 
     #[test]

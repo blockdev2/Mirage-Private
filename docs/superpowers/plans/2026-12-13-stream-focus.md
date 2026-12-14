@@ -64,15 +64,18 @@
 - `watching_area` uses `stage_height(room, focus)` and skips `participants_content` when focused.
 
 - [x] Read `focus` from `self.watching` in `session_view`.
-- [x] In `watching_area`, allocate the full room to the stage when focused.
+- [x] In `watching_area`, give the strip's height to the stage when focused.
+- [x] Keep the block above the controls at the same total height as normal, including rooms shorter than the strip plus a minimum stage.
 - [x] Skip the participant strip and its gap when focused.
 - [x] Keep the chat, divider and call controls in their existing scopes.
+- [x] Add a conservation test for room values below, at and above the strip-plus-stage threshold.
+- [x] Review fix: keep the normal block height in short rooms; add the conservation test and repaint on toggle.
 
 ## Task 4: Verification and notes
 
 - [x] Run `cargo fmt -p ts6-desktop -- --check` (passed).
 - [x] Run `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings` (passed).
-- [x] Run `cargo test -p ts6-desktop` (93 passed; includes the three focus tests).
+- [x] Run `cargo test -p ts6-desktop` (94 passed; includes the four focus/layout tests).
 - [x] Run `python scripts/check_repository.py` (0 findings).
 - [x] Add an Unreleased changelog entry.
 - [x] Commit the design, plan and implementation.

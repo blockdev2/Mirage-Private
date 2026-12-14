@@ -51,11 +51,13 @@ participant strip, leaving unused room below.
   participantes". The button follows the same overlay fade as the other stream
   controls.
 - In focus mode:
-  - `watching_area` gives the stage the whole `room` (no participant strip)
-    and skips `participants_content`.
-  - The stage's containing area uses the full main-area width instead of the
-    normal `CONTENT_MAX_WIDTH` cap. The area is still centered and keeps the
-    existing horizontal margins.
+  - `watching_area` gives the stage the strip's height (no participant strip)
+    and skips `participants_content`. The block above the controls keeps the
+    same total height, so the chat does not move even when the room is short.
+  - On windows wider than the normal `CONTENT_MAX_WIDTH` cap, the stage's
+    containing area uses the full main-area width. The area is still centered
+    and keeps the existing horizontal margins. On narrower windows the visible
+    gain is the strip's height.
   - The chat section, divider and call controls keep their current positions
     and sizes.
 - The button is hidden in fullscreen and in the popped-out stream window,

@@ -4,7 +4,7 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
-- **Expand the stream and hide the participants.** A focus button in the stream's bottom-right controls hides the participant cards and lets the picture use the full main-area width; the chat and call controls stay where they are. The same button restores the cards, and the mode ends with the stream.
+- **Expand the stream and hide the participants.** A focus button in the stream's bottom-right controls hides the participant cards and gives their height to the stream stage; on wide windows the stage can also use the full main-area width. The chat and call controls stay where they are, even in a short window. The same button restores the cards, and the mode ends with the stream.
 
 - **The stream overlay hides while you watch.** The AO VIVO badge, the close and pop-out buttons and the volume bar fade out after 2.5 seconds without mouse movement, and come back when the mouse moves over the picture, like a video player. The cursor hides with them.
 
