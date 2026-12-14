@@ -88,6 +88,12 @@ pub enum Wake<T = ()> {
     Command(T),
 }
 
+/// A captured frame that arrives while the library reconnects is not a fatal
+/// session error; dropping it lets the automatic reconnect finish.
+fn audio_send_is_transient(error: &tsclientlib::Error) -> bool {
+    matches!(error, tsclientlib::Error::NotConnected)
+}
+
 /// Our own connection quality, measured by the protocol layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OwnNetwork {
@@ -468,6 +474,15 @@ impl Session {
                                 Ok(()) => {
                                     self.audio_frames_sent += 1;
                                     sent_any = true;
+                                }
+                                // The library reconnects a timed-out session by itself.
+                                // A captured frame arriving during that window must not
+                                // end the session: drop it and keep polling.
+                                Err(err) if audio_send_is_transient(&err) => {
+                                    tracing::debug!(
+                                        %err,
+                                        "dropping captured audio while reconnecting"
+                                    );
                                 }
                                 Err(err) => {
                                     tracing::error!(%err, "failed to send captured audio");
@@ -1027,6 +1042,12 @@ fn raw_text_items(message: &InMessage, own_id: Option<u16>, channel_id: Option<u
 #[cfg(test)]
 mod chat_tests {
     use super::*;
+
+    #[test]
+    fn only_a_reconnecting_audio_send_is_transient() {
+        assert!(audio_send_is_transient(&tsclientlib::Error::NotConnected));
+        assert!(!audio_send_is_transient(&tsclientlib::Error::ConnectionGone));
+    }
 
     #[test]
     fn a_removal_is_described_with_who_did_it() {
