@@ -94,6 +94,8 @@ fn load_photo_texture(
 /// Actions offered by a server row's menu or connect button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowAction {
+    Monitor,
+    StopMonitor,
     Connect,
     Edit,
     ToggleFavorite,
@@ -111,6 +113,7 @@ struct SavedHeader {
 }
 
 struct RowSpec<'a> {
+    saved_expanded: Option<bool>,
     id: String,
     name: &'a str,
     address: &'a str,
@@ -153,7 +156,11 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             double_clicked: false,
             action: None,
         };
-        let height = if spec.compact { 52.0 } else { 64.0 };
+        let height = if spec.compact && spec.saved_expanded.is_none() {
+            52.0
+        } else {
+            64.0
+        };
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, spec.name));
@@ -206,6 +213,12 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             false,
         );
         let text_x = rect.left() + pad + avatar + 12.0;
+        let title_y = rect.top()
+            + if spec.saved_expanded.is_some() {
+                7.0
+            } else {
+                height / 2.0 - 17.0
+            };
 
         // Controls on the right, measured first so the text can stop before them.
         let has_menu = !spec.menu.is_empty();
@@ -226,9 +239,23 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             edge -= ROW_BUTTON + 8.0;
             r
         });
+        if let Some(expanded) = spec.saved_expanded {
+            painter.text(
+                pos2(edge - 7.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                if expanded {
+                    icon::CARET_DOWN
+                } else {
+                    icon::CARET_RIGHT
+                },
+                FontId::new(12.0, theme::icons()),
+                theme::TEXT_2,
+            );
+            edge -= 20.0;
+        }
 
         let mut text_right = edge;
-        if let Some(meta) = &spec.meta {
+        if let Some(meta) = spec.meta.as_ref().filter(|_| spec.saved_expanded.is_none()) {
             let galley = painter.layout_no_wrap(
                 meta.clone(),
                 FontId::new(12.5, theme::medium()),
@@ -258,13 +285,10 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             name_room.max(0.0),
         );
         let name_size = name.size();
-        painter.galley(pos2(text_x, rect.center().y - 17.0), name, theme::TEXT);
+        painter.galley(pos2(text_x, title_y), name, theme::TEXT);
         if spec.favorite && room > 24.0 {
             painter.text(
-                pos2(
-                    text_x + name_size.x + 6.0,
-                    rect.center().y - 17.0 + name_size.y / 2.0,
-                ),
+                pos2(text_x + name_size.x + 6.0, title_y + name_size.y / 2.0),
                 Align2::LEFT_CENTER,
                 icon::BOOKMARK_SIMPLE,
                 FontId::new(13.0, theme::icons()),
@@ -278,9 +302,31 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             theme::TEXT_3,
             room,
         );
+        if let Some(status) = spec
+            .meta
+            .as_deref()
+            .filter(|_| spec.saved_expanded.is_some())
+        {
+            let label = theme::fit_text(
+                &painter,
+                status,
+                FontId::new(12.0, theme::medium()),
+                theme::TEXT_2,
+                room,
+            );
+            painter.galley(pos2(text_x, rect.top() + 25.0), label, theme::TEXT_2);
+        }
         theme::masked_text(
             &painter,
-            pos2(text_x, rect.center().y + 1.0),
+            pos2(
+                text_x,
+                rect.center().y
+                    + if spec.saved_expanded.is_some() {
+                        9.0
+                    } else {
+                        1.0
+                    },
+            ),
             address,
             theme::TEXT_3,
             spec.reveal,
@@ -730,6 +776,7 @@ impl App {
         let t = self.t;
         let selected = self.selected_favorite.as_deref() == Some(favorite.id.as_str());
         let spec = RowSpec {
+            saved_expanded: None,
             id: format!("fav-{}", favorite.id),
             name: &favorite.name,
             address: &favorite.address,
@@ -763,20 +810,54 @@ impl App {
 
     /// One server kept from a previous session, expandable into its cached tree.
     fn saved_server_row(&mut self, ui: &mut egui::Ui, server: &SavedHeader) {
+        use super::presence::Presence;
+
         let t = self.t;
-        let selected = self.cached_open.as_deref() == Some(server.address.as_str());
-        let ago = crate::store::now_secs().saturating_sub(server.last_seen);
-        let people = t.people(server.people);
+        let selected = self.cached_open_channels.contains_key(&server.address);
+        let ago = store::now_secs().saturating_sub(server.last_seen);
+        let monitor = self
+            .presence
+            .get(&server.address)
+            .map(|monitor| (monitor.query, monitor.state()));
+        let (status, people, live) = match &monitor {
+            Some((query, Presence::Live(snapshot))) => (
+                if *query {
+                    "Ao vivo via WebQuery"
+                } else {
+                    "Ao vivo • você está online"
+                },
+                snapshot.clients.len(),
+                Some(snapshot),
+            ),
+            Some((_, Presence::Starting)) => ("Atualizando presença", server.people, None),
+            Some((_, Presence::Unavailable)) => {
+                ("Indisponível • estado salvo", server.people, None)
+            }
+            None => (t.saved_state_label, server.people, None),
+        };
+        let state = format!("{status} · {}", t.people(people));
         let favorite_label = if server.favorite {
             t.menu_remove_favorite
         } else {
             t.menu_add_favorite
         };
+        let mut menu = vec![
+            (RowAction::Connect, t.menu_connect),
+            (RowAction::ToggleFavorite, favorite_label),
+            (RowAction::RemoveSaved, t.menu_remove_server),
+        ];
+        if matches!(monitor, None | Some((_, Presence::Unavailable))) {
+            menu.insert(1, (RowAction::Monitor, "Acompanhar servidor"));
+        }
+        if monitor.is_some() {
+            menu.insert(1, (RowAction::StopMonitor, "Parar acompanhamento"));
+        }
         let spec = RowSpec {
+            saved_expanded: Some(selected),
             id: format!("saved-{}", server.address),
             name: &server.name,
             address: &server.address,
-            meta: Some(format!("{} · {people}", t.last_access(ago))),
+            meta: Some(state),
             favorite: server.favorite,
             selected,
             compact: true,
@@ -784,11 +865,7 @@ impl App {
             separator: false,
             reveal: self.address_reveal(ui.ctx()),
             connect_enabled: self.can_connect(),
-            menu: vec![
-                (RowAction::Connect, t.menu_connect),
-                (RowAction::ToggleFavorite, favorite_label),
-                (RowAction::RemoveSaved, t.menu_remove_server),
-            ],
+            menu,
             connect_label: t.menu_connect,
             menu_label: t.more_options,
         };
@@ -801,34 +878,31 @@ impl App {
         if let Some(action) = outcome.action {
             self.row_action(action, &server.address, &server.name);
         }
-        if self.cached_open.as_deref() == Some(server.address.as_str()) {
-            if let Some(saved) = self.store.saved_server(&server.address).cloned() {
-                self.cached_tree(ui, &saved);
+        if self.cached_open_channels.contains_key(&server.address) {
+            if let Some(mut saved) = self.store.saved_server(&server.address).cloned() {
+                if let Some(snapshot) = live {
+                    saved.snapshot = snapshot.as_ref().clone();
+                    self.cached_tree(ui, &saved, status, "Presença atualizada nesta janela.");
+                } else {
+                    self.cached_tree(ui, &saved, &t.last_access(ago), t.saved_state_hint);
+                }
             }
         }
     }
 
     fn toggle_cached_server(&mut self, address: &str) {
         let key = normalize_address(address);
-        if self.cached_open.as_deref() == Some(key.as_str()) {
-            self.cached_open = None;
-        } else {
-            self.cached_open = Some(key);
-            self.cached_open_channels.clear();
-            self.cached_chat = None;
+        if self.cached_open_channels.remove(&key).is_none() {
+            self.cached_open_channels.insert(key, Default::default());
         }
     }
 
-    fn cached_tree(&mut self, ui: &mut egui::Ui, saved: &SavedServer) {
-        let t = self.t;
+    fn cached_tree(&mut self, ui: &mut egui::Ui, saved: &SavedServer, caption: &str, hint: &str) {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
-            ui.label(
-                RichText::new(t.saved_state_hint)
-                    .small()
-                    .color(theme::TEXT_3),
-            );
+            ui.label(RichText::new(caption).small().color(theme::TEXT_2))
+                .on_hover_text(hint);
         });
         ui.add_space(4.0);
         let ids: std::collections::HashSet<u64> =
@@ -866,7 +940,8 @@ impl App {
         let expandable = !members.is_empty() || !children.is_empty();
         let open = self
             .cached_open_channels
-            .get(&channel.id)
+            .get(&saved.address)
+            .and_then(|channels| channels.get(&channel.id))
             .copied()
             .unwrap_or(!members.is_empty());
         let selected = self
@@ -944,7 +1019,9 @@ impl App {
                 .interact_pointer_pos()
                 .is_some_and(|pos| pos.x < rect.left() + 26.0 + indent);
             if on_caret && expandable {
-                self.cached_open_channels.insert(channel.id, !open);
+                if let Some(channels) = self.cached_open_channels.get_mut(&saved.address) {
+                    channels.insert(channel.id, !open);
+                }
             } else {
                 self.open_cached_chat(saved, channel);
             }
@@ -1662,6 +1739,7 @@ impl App {
             menu.push((RowAction::Remove, t.menu_remove_history));
         }
         let spec = RowSpec {
+            saved_expanded: None,
             id: format!("{scope}-{}", normalize_address(&entry.address)),
             name: &name,
             address: &entry.address,
@@ -1781,7 +1859,7 @@ impl App {
 
     /// The nickname for the next connection: the one-off override when set,
     /// otherwise the active profile's.
-    fn effective_nickname(&self) -> Option<String> {
+    pub(super) fn effective_nickname(&self) -> Option<String> {
         if self.use_other_nickname {
             return non_empty(&self.other_nickname);
         }
@@ -1808,6 +1886,14 @@ impl App {
             return;
         };
         let address = address.trim().to_string();
+        let key = normalize_address(&address);
+        if self
+            .presence
+            .get(&key)
+            .is_some_and(|monitor| !monitor.query)
+        {
+            self.presence.remove(&key);
+        }
         if !self.auto_connecting {
             // The user chose a server: stop trying to return to the old one.
             self.reconnect = None;
@@ -1839,6 +1925,15 @@ impl App {
 
     fn row_action(&mut self, action: RowAction, address: &str, name: &str) {
         match action {
+            RowAction::Monitor => {
+                self.presence_setup = Some(super::presence::Setup::new(
+                    address.to_owned(),
+                    name.to_owned(),
+                ));
+            }
+            RowAction::StopMonitor => {
+                self.presence.remove(&normalize_address(address));
+            }
             RowAction::Connect => {
                 self.select_server(address);
                 self.start_connect(address);
@@ -1864,11 +1959,16 @@ impl App {
                 self.store.save();
             }
             RowAction::RemoveSaved => {
+                let key = normalize_address(address);
+                self.presence.remove(&key);
                 self.store.remove_saved_server(address);
                 self.store.save();
-                if self.cached_open.as_deref() == Some(normalize_address(address).as_str()) {
-                    self.cached_open = None;
-                    self.cached_open_channels.clear();
+                self.cached_open_channels.remove(&key);
+                if self
+                    .cached_chat
+                    .as_ref()
+                    .is_some_and(|chat| chat.address == key)
+                {
                     self.cached_chat = None;
                 }
             }
@@ -2027,6 +2127,7 @@ impl App {
 
 impl App {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
+        self.presence_dialog(ctx);
         let t = self.t;
         let Some(mut dialog) = self.dialog.take() else {
             return;

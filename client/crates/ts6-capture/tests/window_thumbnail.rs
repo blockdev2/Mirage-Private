@@ -10,10 +10,7 @@ use ts6_capture::{list_windows, thumbnail, CaptureSource};
 #[ignore = "needs a desktop with a visible window"]
 fn the_largest_window_has_a_thumbnail() {
     let windows = list_windows();
-    assert!(
-        !windows.is_empty(),
-        "no shareable window on this desktop"
-    );
+    assert!(!windows.is_empty(), "no shareable window on this desktop");
     let target = windows
         .iter()
         .max_by_key(|w| u64::from(w.width) * u64::from(w.height))

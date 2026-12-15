@@ -27,6 +27,7 @@ mod dev;
 mod home;
 mod idle;
 mod peer;
+mod presence;
 mod reconnect;
 mod settings;
 mod share;
@@ -321,10 +322,11 @@ pub struct App {
     open_channels: HashMap<u64, bool>,
     /// Whether the connected server shows its channels in the sidebar.
     server_open: bool,
-    /// Address of the saved server whose cached tree is expanded, if any.
-    cached_open: Option<String>,
-    /// Expand overrides of the cached tree; cleared when another server opens.
-    cached_open_channels: HashMap<u64, bool>,
+    /// Independent monitors keyed by normalized saved-server address.
+    presence: HashMap<String, presence::Monitor>,
+    presence_setup: Option<presence::Setup>,
+    /// Expanded saved servers and their per-channel expansion overrides.
+    cached_open_channels: HashMap<String, HashMap<u64, bool>>,
     /// Read-only channel history opened from a cached tree.
     cached_chat: Option<CachedChat>,
 
@@ -450,7 +452,8 @@ impl App {
             connect_started: None,
             open_channels: HashMap::new(),
             server_open: true,
-            cached_open: None,
+            presence: HashMap::new(),
+            presence_setup: None,
             cached_open_channels: HashMap::new(),
             cached_chat: None,
             show_settings: false,
@@ -554,8 +557,10 @@ impl App {
                     // server's tree open with its last known channels and people.
                     if self.server_open {
                         if let Some(address) = self.session_address.as_deref() {
-                            self.cached_open = Some(crate::store::normalize_address(address));
-                            self.cached_open_channels = self.open_channels.clone();
+                            self.cached_open_channels.insert(
+                                crate::store::normalize_address(address),
+                                self.open_channels.clone(),
+                            );
                         }
                     }
                     self.snapshot = None;
@@ -608,10 +613,16 @@ impl App {
                     self.finish_connection(&snapshot.server.name);
                     // A live session takes over the sidebar; cached views would
                     // otherwise sit next to the same server's live state.
-                    self.cached_open = None;
-                    self.cached_open_channels.clear();
-                    self.cached_chat = None;
                     if let Some(address) = self.session_address.clone() {
+                        let key = crate::store::normalize_address(&address);
+                        self.cached_open_channels.remove(&key);
+                        if self
+                            .cached_chat
+                            .as_ref()
+                            .is_some_and(|chat| chat.address == key)
+                        {
+                            self.cached_chat = None;
+                        }
                         for (channel, saved) in self.store.transcripts_for(&address) {
                             self.chat.restore(channel, saved);
                         }
@@ -780,11 +791,16 @@ impl App {
     }
 
     /// The bridge applies both flags on each call, so always send the pair.
-    fn send_mute(&self) {
-        self.send(Command::Mute {
-            input: self.mic_muted,
-            output: self.output_muted,
-        });
+    fn send_mute(&mut self, input: bool, output: bool) {
+        if self
+            .bridge
+            .outgoing
+            .try_send(Command::Mute { input, output })
+            .is_ok()
+        {
+            self.mic_muted = input;
+            self.output_muted = output;
+        }
     }
 
     /// True for a short window after a connect request, until the bridge
@@ -902,6 +918,7 @@ impl App {
             } else {
                 String::new()
             },
+            ptt_required: audio.mode == TransmitMode::PushToTalk,
             input_device: audio.input_device.clone(),
             output_device: audio.output_device.clone(),
             voice_activation: audio.mode == TransmitMode::VoiceActivation,
@@ -959,6 +976,7 @@ impl eframe::App for App {
     /// most one second so a stuck bridge cannot hold the window open.
     fn on_exit(&mut self) {
         crate::tray::remove();
+        self.presence.clear();
         if let (Some(address), Some(snapshot)) =
             (self.session_address.clone(), self.snapshot.clone())
         {
@@ -1182,15 +1200,19 @@ impl App {
             text_room,
         );
         painter.galley(pos2(text_left, rect.center().y - 17.0), title, theme::TEXT);
-        // A live dot and the channel the call is in.
+        // Pair the live dot with a text status so color is not the only cue.
         painter.circle_filled(
             pos2(text_left + 4.0, rect.center().y + 10.0),
             3.5,
             theme::SUCCESS,
         );
+        let status = match channel {
+            Some(channel) => format!("{}: {channel}", t.voice_connected),
+            None => t.voice_connected.to_owned(),
+        };
         let line = theme::fit_text(
             painter,
-            channel.unwrap_or(t.voice_connected),
+            &status,
             FontId::new(12.0, theme::medium()),
             theme::TEXT_2,
             text_room - 14.0,
@@ -2248,8 +2270,7 @@ impl App {
             };
             if theme::icon_button(ui, mic_glyph, mic_label, self.mic_muted, CONTROL_SIZE).clicked()
             {
-                self.mic_muted = !self.mic_muted;
-                self.send_mute();
+                self.send_mute(!self.mic_muted, self.output_muted);
             }
 
             let output_label = if self.output_muted {
@@ -2266,8 +2287,7 @@ impl App {
             )
             .clicked()
             {
-                self.output_muted = !self.output_muted;
-                self.send_mute();
+                self.send_mute(self.mic_muted, !self.output_muted);
             }
 
             if whispering {

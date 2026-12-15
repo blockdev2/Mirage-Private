@@ -488,7 +488,7 @@ async fn session_task(
         match session.as_mut() {
             Some(active) => {
                 let wake = futures::future::poll_fn(|cx| {
-                    active.poll_with(Some(engine.mic_rx_mut()), Some(&mut commands), cx)
+                    active.poll_with(engine.transmitting_mic(), Some(&mut commands), cx)
                 })
                 .await;
                 polls += 1;
@@ -636,6 +636,22 @@ async fn session_task(
                             // command name and size only, never the raw content.
                             tracing::debug!(%name, bytes = content.len(), "unknown server command");
                             if let Some(event) = ts6_core::streams::StreamEvent::parse(&content) {
+                                if streams.is_new_start(&event)
+                                    && active.snapshot().is_ok_and(|snapshot| {
+                                        let publisher = event.control.client_id;
+                                        snapshot.clients.iter().any(|own| {
+                                            own.is_self
+                                                && !own.output_muted
+                                                && snapshot.clients.iter().any(|client| {
+                                                    client.id == publisher
+                                                        && !client.is_self
+                                                        && client.channel_id == own.channel_id
+                                                })
+                                        })
+                                    })
+                                {
+                                    engine.play_cue(ts6_audio::cues::Cue::ShareStarted);
+                                }
                                 let actions = streams.on_event(&event, std::time::Instant::now());
                                 stream_actions(
                                     actions,
@@ -1472,12 +1488,20 @@ async fn apply_command(
             Some(active) => {
                 let muted_input = input.unwrap_or(false);
                 let muted_output = output.unwrap_or(false);
+                if input == Some(true) {
+                    engine.set_mic_muted(true);
+                }
                 match active.set_muted(muted_input, muted_output).await {
-                    Ok(()) => log(
-                        events,
-                        "info",
-                        format!("muted: input={muted_input} output={muted_output}"),
-                    ),
+                    Ok(()) => {
+                        if input == Some(false) {
+                            engine.set_mic_muted(false);
+                        }
+                        log(
+                            events,
+                            "info",
+                            format!("muted: input={muted_input} output={muted_output}"),
+                        );
+                    }
                     Err(error) => log(events, "error", format!("mute change failed: {error:#}")),
                 }
             }
@@ -1488,6 +1512,7 @@ async fn apply_command(
             enabled,
             tone,
             ptt,
+            ptt_required,
             input_device,
             output_device,
             voice_activation,
@@ -1513,9 +1538,7 @@ async fn apply_command(
             if let Some(tone) = tone {
                 config.tone = tone;
             }
-            if let Some(ptt) = ptt {
-                config.ptt = Some(ptt).filter(|key| !key.trim().is_empty());
-            }
+            config.update_ptt(ptt, ptt_required);
             if let Some(device) = input_device {
                 config.input_device = Some(device).filter(|name| !name.is_empty());
             }

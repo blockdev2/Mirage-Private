@@ -298,6 +298,11 @@ impl Picker {
             Tab::Windows => &self.windows,
         }
     }
+
+    fn start_source(&self) -> Option<Source> {
+        self.selected
+            .filter(|source| self.shown().iter().any(|choice| choice.source == *source))
+    }
 }
 
 /// A segment of a tab or option row: the app's selected look, not a color.
@@ -997,12 +1002,12 @@ impl App {
                         .on_hover_text(t.share_audio_hint);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let go = ui
-                            .add_enabled_ui(picker.selected.is_some(), |ui| {
+                            .add_enabled_ui(picker.start_source().is_some(), |ui| {
                                 theme::button(ui, t.share_start, None, theme::Tone::Primary, 140.0)
                             })
                             .inner;
                         if go.clicked() {
-                            start = picker.selected;
+                            start = picker.start_source();
                         }
                         if theme::button(ui, t.cancel, None, theme::Tone::Secondary, 110.0)
                             .clicked()
@@ -1040,6 +1045,27 @@ enum LiveAction {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sharing_requires_a_source_in_the_current_tab() {
+        let source = super::Source::Monitor(0);
+        let mut picker = super::Picker {
+            tab: super::Tab::Screens,
+            monitors: vec![super::Choice {
+                source,
+                title: "Test monitor".into(),
+                detail: String::new(),
+            }],
+            windows: Vec::new(),
+            selected: Some(source),
+            previews: super::Previews::default(),
+        };
+        assert_eq!(picker.start_source(), Some(source));
+        picker.tab = super::Tab::Windows;
+        assert_eq!(picker.start_source(), None);
+        picker.tab = super::Tab::Screens;
+        picker.monitors.clear();
+        assert_eq!(picker.start_source(), None);
+    }
     use super::*;
     use crate::strings::PT;
 

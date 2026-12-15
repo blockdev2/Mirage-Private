@@ -306,6 +306,7 @@ pub enum Command {
         enabled: bool,
         tone: bool,
         ptt: String,
+        ptt_required: bool,
         input_device: String,
         output_device: String,
         voice_activation: bool,

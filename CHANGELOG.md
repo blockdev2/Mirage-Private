@@ -4,6 +4,12 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Saved servers can now show live channel presence via WebQuery or an opt-in
+  audio-free connection. Multiple saved server trees can stay expanded.
+- A local sound plays when another participant starts sharing in your channel.
+- Empty push-to-talk bindings and microphone mute now block local transmission.
+  The share picker only starts a source on the active tab.
+
 - **A prévia da sua transmissão ficou mais fluida.** O painel da transmissão atualiza a cerca de 15 vezes por segundo e a prévia no palco a cerca de 10, contra cerca de 5 antes. A captura agora estica a tela direto para o tamanho pequeno, sem copiar antes a tela inteira, o que reduz o atraso de cada quadro. A prévia é uma cópia local da tela, com menos detalhe que o vídeo enviado: serve para conferir o enquadramento, não a qualidade final.
 
 - **Clique simples expande, clique duplo conecta.** Na lista de servidores, um clique abre ou fecha o estado salvo do servidor; dois cliques rápidos iniciam a conexão. Servidores favoritos e recentes seguem a mesma regra.
