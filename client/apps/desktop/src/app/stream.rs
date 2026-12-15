@@ -27,6 +27,8 @@ pub(super) struct Watching {
     pub state: WatchState,
     /// The stream fills the whole window.
     pub fullscreen: bool,
+    /// The stream hides the participant cards and uses the main area's width.
+    pub focus: bool,
     /// The stream is shown in its own window instead of the main one.
     pub popped: bool,
     /// The fullscreen state last sent to the separate window.
@@ -57,6 +59,24 @@ pub(super) fn install_waker(ctx: &egui::Context) {
 const STRIP_HEIGHT: f32 = 96.0;
 const STRIP_GAP: f32 = 12.0;
 
+/// The stage height for the room. Focus moves the strip's height into the
+/// stage, so the block above the controls keeps its height and the chat does
+/// not move, even when the room is shorter than the strip plus a minimum stage.
+fn stage_height(room: f32, focus: bool) -> f32 {
+    let strip = STRIP_HEIGHT + STRIP_GAP;
+    let normal = (room - strip).max(STRIP_HEIGHT);
+    if focus {
+        normal + strip
+    } else {
+        normal
+    }
+}
+
+/// The focus button only exists in the main window, outside fullscreen.
+fn focus_control_visible(popped: bool, fullscreen: bool) -> bool {
+    !popped && !fullscreen
+}
+
 impl App {
     /// Whether the stream view shows our own share.
     pub(super) fn watching_self(&self) -> bool {
@@ -76,6 +96,7 @@ impl App {
                 client,
                 state: WatchState::Playing,
                 fullscreen: false,
+                focus: false,
                 popped: false,
                 popped_fullscreen: false,
                 texture: None,
@@ -87,6 +108,7 @@ impl App {
             client,
             state: WatchState::Connecting,
             fullscreen: false,
+            focus: false,
             popped: false,
             popped_fullscreen: false,
             texture: None,
@@ -143,23 +165,27 @@ impl App {
         }
     }
 
-    /// The stream above a strip of small participant cards.
+    /// The stream above a strip of small participant cards; focus hides the
+    /// strip and gives its room to the stage.
     pub(super) fn watching_area(
         &mut self,
         ui: &mut egui::Ui,
         participants: &[&ClientInfo],
         room: f32,
     ) {
+        let focus = self.watching.as_ref().is_some_and(|w| w.focus);
         let width = ui.available_width();
-        let stage_height = (room - STRIP_HEIGHT - STRIP_GAP).max(STRIP_HEIGHT);
-        let (stage, _) = ui.allocate_exact_size(vec2(width, stage_height), Sense::hover());
+        let (stage, _) =
+            ui.allocate_exact_size(vec2(width, stage_height(room, focus)), Sense::hover());
         if self.watching.as_ref().is_some_and(|w| w.popped) {
             self.popped_placeholder(ui, stage);
         } else {
             self.stream_stage(ui, stage);
         }
-        ui.add_space(STRIP_GAP);
-        self.participants_content(ui, participants, STRIP_HEIGHT, None);
+        if !focus {
+            ui.add_space(STRIP_GAP);
+            self.participants_content(ui, participants, STRIP_HEIGHT, None);
+        }
     }
 
     /// Where the stream was, while it is in its own window.
@@ -273,7 +299,7 @@ impl App {
             .unwrap_or_default();
         let own = self.watching_self();
         let own_picture = if own {
-            self.share_previews.own_share(ui.ctx(), self.share_source)
+            self.stream_previews.own_share(ui.ctx(), self.share_source)
         } else {
             None
         };
@@ -314,6 +340,17 @@ impl App {
             }
         };
         let stage = picture.unwrap_or(stage);
+        let fullscreen = watching.fullscreen;
+        let popped = watching.popped;
+        let controls_width = if focus_control_visible(popped, fullscreen) {
+            260.0
+        } else {
+            216.0
+        };
+        let bar = Rect::from_min_size(
+            stage.right_bottom() - vec2(8.0 + controls_width, 8.0 + 40.0),
+            vec2(controls_width, 40.0),
+        );
         let painter = ui.painter().with_clip_rect(stage);
         if picture.is_none() {
             painter.rect_filled(stage, CornerRadius::same(8), Color32::from_rgb(8, 9, 11));
@@ -370,14 +407,12 @@ impl App {
         if watching.fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             toggle_fullscreen = true;
         }
-        let fullscreen = watching.fullscreen;
-
         // Like a video player: the overlay shows while the pointer moves over the
         // stage (or something is pressed) and fades out after a short idle.
         const IDLE_HIDE: f64 = 2.5;
         let idle_id = ui.scope_id().with("stream-idle");
         let now = ui.input(|i| i.time);
-        let over = ui.rect_contains_pointer(stage);
+        let over = ui.rect_contains_pointer(stage) || ui.rect_contains_pointer(bar);
         if over && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()) {
             ui.data_mut(|d| d.insert_temp(idle_id, now));
         }
@@ -395,6 +430,9 @@ impl App {
             }
             if toggle_fullscreen {
                 watching.fullscreen = !watching.fullscreen;
+                if watching.fullscreen {
+                    watching.focus = false;
+                }
             }
             return;
         }
@@ -429,7 +467,6 @@ impl App {
             self.stop_watching();
             return;
         }
-        let popped = self.watching.as_ref().is_some_and(|w| w.popped);
         let pop = close.translate(vec2(-44.0, 0.0));
         painter.rect(
             pop,
@@ -452,16 +489,13 @@ impl App {
             if let Some(watching) = self.watching.as_mut() {
                 watching.popped = !watching.popped;
                 watching.fullscreen = false;
+                watching.focus = false;
             }
             return;
         }
 
-        // Volume, mute and fullscreen, bottom-right.
+        // Volume, mute, focus and fullscreen, bottom-right.
         let sink = stream_audio();
-        let bar = Rect::from_min_size(
-            stage.right_bottom() - vec2(8.0 + 216.0, 8.0 + 40.0),
-            vec2(216.0, 40.0),
-        );
         painter.rect(
             bar,
             CornerRadius::same(8),
@@ -504,6 +538,20 @@ impl App {
             .response
             .on_hover_text(t.stream_volume);
         });
+        if focus_control_visible(popped, fullscreen) {
+            let label = if watching.focus {
+                t.stream_focus_exit
+            } else {
+                t.stream_focus_enter
+            };
+            if focus_button(&mut controls, watching.focus, label)
+                .on_hover_text(label)
+                .clicked()
+            {
+                watching.focus = !watching.focus;
+                ui.ctx().request_repaint();
+            }
+        }
         let label = if fullscreen {
             t.fullscreen_exit
         } else {
@@ -518,9 +566,50 @@ impl App {
         if toggle_fullscreen {
             if let Some(watching) = self.watching.as_mut() {
                 watching.fullscreen = !watching.fullscreen;
+                if watching.fullscreen {
+                    watching.focus = false;
+                }
             }
         }
     }
+}
+
+/// A screen outline with an up chevron to expand the stream, down to restore.
+fn focus_button(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
+    let hot = response.hovered() || response.has_focus();
+    let ink = if active && !hot {
+        theme::ACCENT
+    } else if hot {
+        Color32::WHITE
+    } else {
+        theme::TEXT_3
+    };
+    let painter = ui.painter();
+    let screen = Rect::from_center_size(rect.center() - vec2(0.0, 1.0), vec2(22.0, 16.0));
+    painter.rect_stroke(
+        screen,
+        CornerRadius::same(3),
+        Stroke::new(1.4, ink),
+        egui::StrokeKind::Inside,
+    );
+    let stroke = Stroke::new(1.6, ink);
+    let tip = if active { 3.0 } else { -3.0 };
+    let shoulder = -tip * 0.6;
+    let center = screen.center();
+    painter.line_segment(
+        [center + vec2(-4.0, shoulder), center + vec2(0.0, tip)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + vec2(4.0, shoulder), center + vec2(0.0, tip)],
+        stroke,
+    );
+    if response.has_focus() {
+        theme::focus_ring(painter, rect);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Four corner brackets: pointing outward to enter fullscreen, inward to leave.
@@ -564,6 +653,34 @@ pub(super) fn live_badge(painter: &egui::Painter, at: egui::Pos2, text: &str) ->
 mod tests {
     use super::*;
     use crate::strings::PT;
+
+    #[test]
+    fn focus_gives_the_participant_strip_to_the_stage() {
+        assert_eq!(stage_height(500.0, false), 392.0);
+        assert_eq!(stage_height(500.0, true), 500.0);
+        for room in [80.0, 100.0, 200.0, 204.0, 300.0, 500.0] {
+            assert_eq!(
+                stage_height(room, false) + STRIP_HEIGHT + STRIP_GAP,
+                stage_height(room, true),
+                "focus must keep the block above the controls at the same height for {room}"
+            );
+        }
+        assert_eq!(stage_height(80.0, true), 204.0);
+    }
+
+    #[test]
+    fn the_focus_button_is_hidden_in_fullscreen_and_popout() {
+        assert!(focus_control_visible(false, false));
+        assert!(!focus_control_visible(true, false));
+        assert!(!focus_control_visible(false, true));
+        assert!(!focus_control_visible(true, true));
+    }
+
+    #[test]
+    fn focus_labels_are_distinct_and_in_portuguese() {
+        assert_eq!(PT.stream_focus_enter, "Expandir transmissão");
+        assert_eq!(PT.stream_focus_exit, "Mostrar participantes");
+    }
 
     #[test]
     fn every_failure_code_has_its_own_text() {

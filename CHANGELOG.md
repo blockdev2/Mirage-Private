@@ -4,6 +4,20 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Saved servers can now show live channel presence via WebQuery or an opt-in
+  audio-free connection. Multiple saved server trees can stay expanded.
+- A local sound plays when another participant starts sharing in your channel.
+- Empty push-to-talk bindings and microphone mute now block local transmission.
+  The share picker only starts a source on the active tab.
+
+- **A prévia da sua transmissão ficou mais fluida.** O painel da transmissão atualiza a cerca de 15 vezes por segundo e a prévia no palco a cerca de 10, contra cerca de 5 antes. A captura agora estica a tela direto para o tamanho pequeno, sem copiar antes a tela inteira, o que reduz o atraso de cada quadro. A prévia é uma cópia local da tela, com menos detalhe que o vídeo enviado: serve para conferir o enquadramento, não a qualidade final.
+
+- **Clique simples expande, clique duplo conecta.** Na lista de servidores, um clique abre ou fecha o estado salvo do servidor; dois cliques rápidos iniciam a conexão. Servidores favoritos e recentes seguem a mesma regra.
+
+- **Servidores salvos continuam na lista.** Todo servidor em que você já entrou fica na barra lateral mesmo desconectado, com o último estado visto: canais, quem estava em cada canal, mute, ausência e cadeados. Ao desconectar, a árvore do servidor continua aberta com o último estado. Clique no servidor para abrir a árvore salva e clique num canal para ler o histórico local de mensagens, em modo somente leitura. O servidor conectado continua atualizando ao vivo em qualquer tela; o estado é gravado ao desconectar e ao sair. "Conectar" retoma a sessão normal e "Remover servidor" apaga o estado e as conversas daquele servidor. Apenas o chat de canal é restaurado offline; conversas privadas e do servidor não são salvas.
+
+- **Expand the stream and hide the participants.** A focus button in the stream's bottom-right controls hides the participant cards and gives their height to the stream stage; on wide windows the stage can also use the full main-area width. The chat and call controls stay where they are, even in a short window. The same button restores the cards, and the mode ends with the stream.
+
 - **The stream overlay hides while you watch.** The AO VIVO badge, the close and pop-out buttons and the volume bar fade out after 2.5 seconds without mouse movement, and come back when the mouse moves over the picture, like a video player. The cursor hides with them.
 
 - **Watching a friend's stream works again.** 0.2.3 left Tailscale addresses out of streams, but friends on one tailnet may have no other path, so watching an official-client stream never connected. Tailscale is used again for watching and sharing, and the viewer gathers candidates the way 0.2.2 did. Verified by watching an official-client stream from a separate test identity.

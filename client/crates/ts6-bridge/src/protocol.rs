@@ -188,6 +188,9 @@ pub enum Command {
         /// Push-to-talk key binding, e.g. "F13"; empty string disables it.
         #[serde(default)]
         ptt: Option<String>,
+        /// In explicit PTT mode an absent or invalid binding disables transmission.
+        #[serde(default)]
+        ptt_required: bool,
         #[serde(default)]
         input_device: Option<String>,
         #[serde(default)]

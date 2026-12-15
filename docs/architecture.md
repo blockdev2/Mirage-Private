@@ -80,3 +80,43 @@ server by the native client; private and server-wide messages are not saved. `ch
 takes a `scope` (channel, server, private) and the events carry `scope` and `peer_id`;
 the browser frontend renders channel messages only and ignores the others. Poke
 messages are only logged. See [channel chat](channel-chat.md) for verification limits.
+
+## Saved servers
+
+The native client keeps the last state snapshot of up to 50 joined servers in
+`profiles.json`, keyed by normalized address: server metadata, channels and
+clients, with defensive caps on the cached tree. The connected server updates
+this cache on every state event and the session stays live when the user returns
+to the home screen. The file is written on disconnect and on exit. Offline rows
+render the cached tree read-only; channel transcripts already kept for the
+server are readable, while private and server-wide messages are never saved.
+Only one primary voice session is live at a time. Saved servers show last-known
+state unless presence monitoring is active. Removing a saved server also removes
+its history entry and transcripts. The browser
+frontend has no saved-server list.
+# Desktop saved-server presentation
+
+The desktop sidebar labels saved server rows even while collapsed and shows an
+expansion indicator. The expanded tree shows when the state was last seen.
+The live server row labels the ongoing voice connection, and saved channel
+transcripts identify themselves as read-only.
+
+The desktop sends its PTT mode explicitly: an empty or invalid key in PTT
+mode blocks microphone transmission. The share picker only starts a source
+listed on the active tab.
+The bridge also blocks local transmission on microphone mute and drops queued
+capture frames before resuming.
+
+A new stream announcement from another participant in the current channel
+plays a local cue. Stream information replies and duplicate announcements do
+not trigger the cue.
+
+Saved servers can be monitored independently from their sidebar menu.
+Multiple saved server trees can be expanded at the same time.
+WebQuery polls `channellist` and `clientlist` every 15 seconds using an explicit
+virtual-server URL and optional read-only API key. HTTPS is required outside
+loopback. The audio-free TeamSpeak mode instead opens a separate, visible
+client session and continuously polls it on its owning thread. Neither mode
+starts capture, playback, or recording, and WebQuery failures never launch a
+TeamSpeak session automatically. Monitors and credentials are held in memory
+for the current app run; stopping a monitor restores the normal saved view.

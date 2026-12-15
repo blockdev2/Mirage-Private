@@ -56,6 +56,44 @@ impl Default for AudioConfig {
     }
 }
 
+impl AudioConfig {
+    pub fn update_ptt(&mut self, binding: Option<String>, required: bool) {
+        if required {
+            // Some, even when blank, selects the fail-closed PTT path.
+            self.ptt = Some(binding.unwrap_or_default());
+        } else if let Some(binding) = binding {
+            self.ptt = Some(binding).filter(|key| !key.trim().is_empty());
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn muted_microphone_withholds_capture_and_discards_frames_before_resume() {
+    let mut engine = AudioEngine::new();
+    engine.mic_tx.try_send(vec![1]).unwrap();
+    engine.set_mic_muted(true);
+    assert!(engine.transmitting_mic().is_none());
+    engine.mic_tx.try_send(vec![2]).unwrap();
+    engine.set_mic_muted(false);
+    assert!(engine.transmitting_mic().unwrap().try_recv().is_err());
+    engine.mic_tx.try_send(vec![3]).unwrap();
+    assert_eq!(
+        engine.transmitting_mic().unwrap().try_recv().unwrap(),
+        vec![3]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn required_ptt_keeps_an_unbound_key_from_selecting_continuous_capture() {
+    for binding in [None, Some(String::new()), Some("  ".into())] {
+        let mut config = AudioConfig::default();
+        config.update_ptt(binding, true);
+        assert!(config.ptt.is_some());
+    }
+}
+
 pub struct AudioEngine {
     playback: Option<ts6_audio::Playback>,
     capture: Option<ts6_audio::Capture>,
@@ -63,6 +101,7 @@ pub struct AudioEngine {
     ptt: Option<ts6_input::PttMonitor>,
     mic_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mic_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    mic_muted: bool,
     tone_stop: Option<Arc<AtomicBool>>,
     tone_thread: Option<std::thread::JoinHandle<()>>,
     pub tone: bool,
@@ -93,6 +132,7 @@ impl AudioEngine {
             ptt: None,
             mic_tx,
             mic_rx,
+            mic_muted: false,
             tone_stop: None,
             tone_thread: None,
             tone: false,
@@ -108,8 +148,15 @@ impl AudioEngine {
     }
 
     /// The session polls this for microphone frames.
-    pub fn mic_rx_mut(&mut self) -> &mut tokio::sync::mpsc::Receiver<Vec<u8>> {
-        &mut self.mic_rx
+    pub fn set_mic_muted(&mut self, muted: bool) {
+        if muted != self.mic_muted {
+            self.mic_muted = muted;
+            while self.mic_rx.try_recv().is_ok() {}
+        }
+    }
+
+    pub fn transmitting_mic(&mut self) -> Option<&mut tokio::sync::mpsc::Receiver<Vec<u8>>> {
+        (!self.mic_muted).then_some(&mut self.mic_rx)
     }
 
     /// A received voice packet: note who is speaking and queue it for playback.
@@ -167,30 +214,6 @@ impl AudioEngine {
             return;
         }
 
-        // Push-to-talk, when bound: the gate sits between the source and the session.
-        let binding = config.ptt.clone().filter(|key| !key.trim().is_empty());
-        let mut monitor = None;
-        let target = match &binding {
-            Some(key) => match ts6_input::bind_ptt(key) {
-                Ok(started) => {
-                    let (source_tx, source_rx) =
-                        tokio::sync::mpsc::channel::<Vec<u8>>(MIC_QUEUE_FRAMES);
-                    let gate =
-                        ts6_input::Gate::start(source_rx, self.mic_tx.clone(), started.pressed());
-                    self.gate = Some(gate);
-                    monitor = Some(started);
-                    source_tx
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "PTT unavailable; transmission disabled");
-                    return;
-                }
-            },
-            None => self.mic_tx.clone(),
-        };
-        self.ptt = monitor;
-        self.ptt_binding = self.ptt.as_ref().and_then(|_| binding.clone());
-
         // Playback (receiving voice).
         if self.playback.is_none() {
             match ts6_audio::start_playback(config.output_device.clone(), self.monitor.clone()) {
@@ -206,6 +229,31 @@ impl AudioEngine {
                 Err(error) => tracing::warn!(%error, "playback unavailable"),
             }
         }
+
+        // A binding failure blocks capture independently of playback.
+        let binding = config.ptt.clone();
+        let target = if let Some(key) = &binding {
+            match ts6_input::bind_ptt(key) {
+                Ok(monitor) => {
+                    let (source_tx, source_rx) =
+                        tokio::sync::mpsc::channel::<Vec<u8>>(MIC_QUEUE_FRAMES);
+                    self.gate = Some(ts6_input::Gate::start(
+                        source_rx,
+                        self.mic_tx.clone(),
+                        monitor.pressed(),
+                    ));
+                    self.ptt = Some(monitor);
+                    source_tx
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "PTT unavailable; transmission disabled");
+                    return;
+                }
+            }
+        } else {
+            self.mic_tx.clone()
+        };
+        self.ptt_binding = binding;
 
         // Source: synthetic tone when asked, otherwise the real microphone.
         // An unavailable microphone is reported, never silently replaced by a tone.
@@ -281,6 +329,9 @@ impl AudioEngine {
 
     /// Whether our own voice is going out right now.
     pub fn transmitting(&self) -> bool {
+        if self.mic_muted {
+            return false;
+        }
         if self.tone {
             return self
                 .ptt
