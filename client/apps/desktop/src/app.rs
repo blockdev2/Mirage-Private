@@ -684,7 +684,7 @@ impl App {
             } => {
                 let state = match file {
                     Some(file) => ChatFile::Ready {
-                        uri: format!("file://{}", file.replace('\\', "/")),
+                        uri: file_uri(&file),
                         file,
                         picture: matches!(kind.as_deref(), Some("image" | "gif")),
                     },
@@ -2506,8 +2506,7 @@ impl App {
                             card.left_top() + vec2(10.0, 10.0),
                             card.right_bottom() - vec2(10.0, 34.0),
                         );
-                        let uri =
-                            format!("file://{}", path.display().to_string().replace('\\', "/"));
+                        let uri = file_uri(&path.display().to_string());
                         let texture = self
                             .staged_previews
                             .entry(path.clone())
@@ -3144,6 +3143,13 @@ fn copy_picture(ctx: &egui::Context, file: &str) {
             rgba.as_raw(),
         ));
     }
+}
+
+/// `file:///C:/x` on Windows: egui reads `file://C:/x` as a network host.
+fn file_uri(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    format!("file://{slash}{path}")
 }
 
 /// Asks where to save a cached chat picture and copies it there.

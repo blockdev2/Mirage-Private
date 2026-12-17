@@ -132,25 +132,21 @@ pub struct ServerRef {
 }
 
 /// Message text announcing an uploaded attachment.
-pub fn compose(kind: Kind, file: &ChannelFile, server: &ServerRef, unix_time: u64) -> String {
-    let dir = encode(&file.dir);
-    let name = encode(&file.name);
-    if kind.is_picture() {
-        format!(
-            "[IMG]ts3image://{name}?channel={}&path={dir}[/IMG]",
-            file.channel_id
-        )
-    } else {
-        format!(
-            "[URL=ts3file://{}?port={}&serverUID={}&channel={}&path={dir}&filename={name}&isDir=0&size={}&fileDateTime={unix_time}]{}[/URL]",
-            server.host,
-            server.port,
-            encode(&server.unique_id),
-            file.channel_id,
-            file.size.unwrap_or(0),
-            escape_bbcode(&file.name)
-        )
-    }
+pub fn compose(_kind: Kind, file: &ChannelFile, server: &ServerRef, unix_time: u64) -> String {
+    // Pictures use ts3file too: the official TS6 client ignores
+    // `[IMG]ts3image://` (empty bubble) but shows ts3file links as a download
+    // card. Mirage shows ts3file pictures inline by their extension.
+    format!(
+        "[URL=ts3file://{}?port={}&serverUID={}&channel={}&path={}&filename={}&isDir=0&size={}&fileDateTime={unix_time}]{}[/URL]",
+        server.host,
+        server.port,
+        encode(&server.unique_id),
+        file.channel_id,
+        encode(&file.dir),
+        encode(&file.name),
+        file.size.unwrap_or(0),
+        escape_bbcode(&file.name)
+    )
 }
 
 /// One piece of an incoming message.
@@ -231,7 +227,11 @@ fn parse_tag(text: &str) -> Option<(Segment, usize)> {
             label.trim().to_string()
         };
         let segment = if let Some(file) = parse_ts3file(&url) {
-            Segment::File(file)
+            if is_picture_name(&file.name) {
+                Segment::Picture(file)
+            } else {
+                Segment::File(file)
+            }
         } else if is_web_url(&url) {
             Segment::Link { url, label }
         } else {
@@ -240,6 +240,14 @@ fn parse_tag(text: &str) -> Option<(Segment, usize)> {
         return Some((segment, end + 6));
     }
     None
+}
+
+/// Display hint only; fetched bytes are still sniffed by content.
+fn is_picture_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
 }
 
 fn find_ci(text: &str, needle: &str) -> Option<usize> {
@@ -539,20 +547,17 @@ mod tests {
             size: Some(1234),
         };
         let image = compose(Kind::Image, &file, &server(), 1_700_000_000);
-        assert!(image
-            .starts_with("[IMG]ts3image://mirage-ab-my%20photo%20%5B1%5D.png?channel=7&path=%2F"));
-        assert_eq!(
-            parse(&image),
-            vec![Segment::Picture(ChannelFile {
-                size: None,
-                ..file.clone()
-            })]
-        );
+        assert!(image.starts_with("[URL=ts3file://"), "{image}");
+        assert!(image.contains("serverUID=abc%2Bdef%3D"));
+        assert!(image.ends_with("]mirage-ab-my photo _1_.png[/URL]"));
+        assert_eq!(parse(&image), vec![Segment::Picture(file.clone())]);
 
-        let link = compose(Kind::File, &file, &server(), 1_700_000_000);
-        assert!(link.contains("serverUID=abc%2Bdef%3D"));
-        assert!(link.ends_with("]mirage-ab-my photo _1_.png[/URL]"));
-        assert_eq!(parse(&link), vec![Segment::File(file)]);
+        let doc = ChannelFile {
+            name: "mirage-ab-notes.txt".into(),
+            ..file
+        };
+        let link = compose(Kind::File, &doc, &server(), 1_700_000_000);
+        assert_eq!(parse(&link), vec![Segment::File(doc)]);
     }
 
     #[test]
