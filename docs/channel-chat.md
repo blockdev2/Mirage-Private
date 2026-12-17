@@ -65,8 +65,10 @@ classic, account-free TeamSpeak mechanisms, so no myTS account is needed:
    current channel's file transfer under a unique `mirage-<token>-<name>` name
    without overwriting anything.
 2. After the upload completes, the bridge posts a legacy BBCode message that
-   references it: `[IMG]ts3image://…?channel=…&path=…[/IMG]` for pictures and
-   `[URL=ts3file://…]name[/URL]` for other files. If the user changed channel
+   references it: `[URL=ts3file://…]name[/URL]` for pictures and files alike.
+   The official TS6 client ignores `[IMG]ts3image://` (empty bubble) but shows
+   ts3file links as a download card; Mirage shows ts3file links whose name ends
+   in a picture extension inline, and still reads older `ts3image` messages. If the user changed channel
    meanwhile, nothing is posted (`stale_channel`).
 3. Every `chat` event carries `attachments` parsed from the text (`picture`,
    `file`, `web_picture`, `link`); text-only frontends can ignore it. `chat_fetch`
@@ -89,8 +91,10 @@ through unchanged.
 
 The current official TS6 client sends its own attachments through the myTS
 central service and Matrix rooms, which need an account. Mirage does not
-implement that path yet; whether that client renders the legacy BBCode
-references above has not been checked.
+implement that path: the message is JSON
+(`{"msg_type":"ts.file.myts","file_id",…,"chat_user_id",…}`) and the official
+client downloads it through its native chat library with the sender's myTS
+session, so Mirage shows only the name and size.
 
 ## Verification
 

@@ -7,10 +7,12 @@
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
 use anyhow::{anyhow, bail, Context, Result};
-use rtc::interceptor::Registry;
+use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+use rtc::peer_connection::configuration::interceptor_registry::{
+    configure_congestion_control, register_default_interceptors, CongestionFeedback,
+};
 use rtc::peer_connection::configuration::media_engine::{
     MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS,
 };
@@ -256,13 +258,63 @@ pub fn usable_host_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Google congestion control that publishes its target where the sender can
+/// read it: the interceptor chain owns the estimator, so the number is pushed.
+struct ReportingEstimator {
+    inner: Gcc,
+    target_bps: Arc<AtomicU64>,
+}
+
+impl ReportingEstimator {
+    fn publish(&self) {
+        self.target_bps
+            .store(self.inner.target_bitrate() as u64, Ordering::Relaxed);
+    }
+}
+
+impl BandwidthEstimator for ReportingEstimator {
+    fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
+        self.inner.on_reports(now, reports);
+        self.publish();
+    }
+    fn target_bitrate(&self) -> f64 {
+        self.inner.target_bitrate()
+    }
+    fn handle_timeout(&mut self, now: Instant) {
+        self.inner.handle_timeout(now);
+        self.publish();
+    }
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.inner.poll_timeout()
+    }
+    fn stats(&self) -> EstimatorStats {
+        self.inner.stats()
+    }
+}
+
+/// Bounds of the send-rate estimate, in kbit/s.
+const MIN_TARGET_KBPS: f64 = 300.0;
+
 async fn connect(
     bind: IpAddr,
     media: MediaEngine,
     shared: Shared,
+    estimator: Option<ReportingEstimator>,
 ) -> Result<Arc<dyn PeerConnection>> {
     let mut media = media;
-    let registry = register_default_interceptors(Registry::new(), &mut media)
+    let base = match estimator {
+        // Send-side congestion control and pacing: the viewer reports arrivals
+        // (transport-cc) and the estimate follows the path, like libwebrtc.
+        Some(estimator) => configure_congestion_control(
+            Registry::new(),
+            estimator,
+            CongestionFeedback::Twcc,
+            &mut media,
+        )
+        .map_err(|_| anyhow!("cannot register congestion control"))?,
+        None => Registry::new(),
+    };
+    let registry = register_default_interceptors(base, &mut media)
         .map_err(|_| anyhow!("cannot register interceptors"))?;
     let runtime = media_runtime().ok_or_else(|| anyhow!("no async runtime available"))?;
     let connection = PeerConnectionBuilder::new()
@@ -294,10 +346,34 @@ pub struct Publisher {
     remote: Remote,
     signals: Receiver<Signal>,
     connected: Arc<AtomicBool>,
+    /// The congestion estimate in bit/s; 0 when this peer does not estimate.
+    target_bps: Arc<AtomicU64>,
 }
 
 impl Publisher {
+    /// A publisher that sends at whatever rate it is given.
     pub async fn new(bind: IpAddr) -> Result<Self> {
+        Self::build(bind, None).await
+    }
+
+    /// A publisher whose send rate is estimated from the viewer's feedback,
+    /// starting at (and never above) `ceiling_kbps`; read it with
+    /// [`target_kbps`](Self::target_kbps). Starting at the ceiling means a
+    /// viewer that sends no feedback gets the same stream as `new`.
+    pub async fn adaptive(bind: IpAddr, ceiling_kbps: u32) -> Result<Self> {
+        Self::build(bind, Some(ceiling_kbps)).await
+    }
+
+    async fn build(bind: IpAddr, ceiling_kbps: Option<u32>) -> Result<Self> {
+        let target_bps = Arc::new(AtomicU64::new(0));
+        let estimator = ceiling_kbps.map(|ceiling| {
+            let ceiling = f64::from(ceiling.max(300)) * 1000.0;
+            target_bps.store(ceiling as u64, Ordering::Relaxed);
+            ReportingEstimator {
+                inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0, ceiling),
+                target_bps: Arc::clone(&target_bps),
+            }
+        });
         let mut media = MediaEngine::default();
         media
             .register_codec(h264(), RtpCodecKind::Video)
@@ -312,7 +388,7 @@ impl Publisher {
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
         };
-        let connection = connect(bind, media, shared).await?;
+        let connection = connect(bind, media, shared, estimator).await?;
         let ssrc = rand_ssrc();
         let track = Arc::new(
             TrackLocalStaticSample::new(
@@ -384,7 +460,17 @@ impl Publisher {
             remote: Remote::default(),
             signals,
             connected,
+            target_bps,
         })
+    }
+
+    /// The send rate the path looks able to carry, in kbit/s; `None` for a
+    /// publisher without congestion control.
+    pub fn target_kbps(&self) -> Option<u32> {
+        match self.target_bps.load(Ordering::Relaxed) {
+            0 => None,
+            bps => Some(u32::try_from(bps / 1000).unwrap_or(u32::MAX)),
+        }
     }
 
     /// The SDP offer for `respondjoinstreamrequest`, in the next SDP layout of
@@ -541,7 +627,7 @@ impl Viewer {
             packets: Arc::clone(&packets),
         };
         Ok(Self {
-            connection: connect(bind, media, shared).await?,
+            connection: connect(bind, media, shared, None).await?,
             remote: Remote::default(),
             signals,
             packets,

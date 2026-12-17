@@ -13,7 +13,7 @@ use crate::config::{fit_size, CaptureConfig, CaptureSource, EncodedUnit};
 use crate::convert::Converter;
 use crate::encoder::{ContextProtection, H264Encoder, MfRuntime};
 use anyhow::{anyhow, Context as _, Result};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -55,6 +55,8 @@ struct Flags {
     next: Arc<Mutex<Option<CaptureConfig>>>,
     units: SyncSender<EncodedUnit>,
     keyframe: Arc<AtomicBool>,
+    /// Ceiling on the bitrate in kbit/s while the path is weak; 0 is none.
+    cap_kbps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
 }
@@ -132,6 +134,12 @@ impl Handler {
         if self.flags.keyframe.swap(false, Ordering::AcqRel) {
             pipeline.encoder.request_keyframe();
         }
+        // A rebuilt encoder starts at the quality's bitrate; the cap follows.
+        let cap = self.flags.cap_kbps.load(Ordering::Relaxed);
+        pipeline.encoder.set_bitrate(match cap {
+            0 => config.bitrate_kbps,
+            cap => cap.min(config.bitrate_kbps),
+        });
         let time = i64::try_from(self.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
         let nv12 = pipeline.converter.convert(frame.as_raw_texture())?;
         let units = pipeline.encoder.encode(nv12, time)?;
@@ -213,6 +221,7 @@ pub struct ScreenCapture {
     next: Arc<Mutex<Option<CaptureConfig>>>,
     units: Receiver<EncodedUnit>,
     keyframe: Arc<AtomicBool>,
+    cap_kbps: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
 }
@@ -226,6 +235,7 @@ impl ScreenCapture {
         let (sender, units) = sync_channel(QUEUE);
         let keyframe = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+        let cap_kbps = Arc::new(AtomicU32::new(0));
         let failure = Arc::new(Mutex::new(None));
         let next = Arc::new(Mutex::new(None));
         let flags = Flags {
@@ -233,6 +243,7 @@ impl ScreenCapture {
             next: Arc::clone(&next),
             units: sender,
             keyframe: Arc::clone(&keyframe),
+            cap_kbps: Arc::clone(&cap_kbps),
             stop: Arc::clone(&stop),
             failure: Arc::clone(&failure),
         };
@@ -259,6 +270,7 @@ impl ScreenCapture {
             next,
             units,
             keyframe,
+            cap_kbps,
             stop,
             failure,
         })
@@ -274,6 +286,12 @@ impl ScreenCapture {
     pub fn set_quality(&mut self, quality: crate::config::Quality) {
         self.config = quality.apply(self.config);
         *self.next.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.config);
+    }
+
+    /// Limits the bitrate to `kbps` (0 lifts the limit), applied at the next
+    /// frame without a restart. The quality's own bitrate stays the ceiling.
+    pub fn set_bitrate_cap(&self, kbps: u32) {
+        self.cap_kbps.store(kbps, Ordering::Relaxed);
     }
 
     /// The next unit will be a keyframe (a viewer joined, a packet was lost).

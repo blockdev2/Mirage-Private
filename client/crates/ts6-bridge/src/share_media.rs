@@ -124,6 +124,8 @@ pub struct Source {
     pub keyframe: Arc<AtomicBool>,
     /// A quality to switch to, picked up by the capture thread.
     pub quality: Arc<std::sync::Mutex<Option<Quality>>>,
+    /// Bitrate ceiling in kbit/s the path can carry; 0 lifts it.
+    pub bitrate_cap: Arc<AtomicU32>,
     pub guard: Option<Box<dyn Send>>,
 }
 
@@ -222,6 +224,8 @@ async fn run(
     // a viewer that sees no picture can be told apart from one never sent to.
     let (mut sent, mut sent_bytes, mut send_errors) = (0u32, 0usize, 0u32);
     let mut stats_at = Instant::now();
+    // The bitrate of the chosen quality: a new viewer's estimate starts there.
+    let mut ceiling_kbps = 0u32;
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sound_tick = tokio::time::interval(SOUND_TICK);
@@ -243,6 +247,7 @@ async fn run(
                         if source.is_some() {
                             continue;
                         }
+                        ceiling_kbps = quality_kbps(quality);
                         let report = match starter(chosen, quality) {
                             Ok(started) => {
                                 source = Some(started);
@@ -258,7 +263,7 @@ async fn run(
                         if let Some(old) = viewers.remove(&viewer) {
                             old.publisher.close().await;
                         }
-                        match add_viewer(bind, viewer).await {
+                        match add_viewer(bind, viewer, ceiling_kbps).await {
                             Ok((publisher, sdp)) => {
                                 viewers.insert(viewer, Viewer {
                                     publisher,
@@ -300,6 +305,7 @@ async fn run(
                         if let Some(source) = &source {
                             *source.quality.lock().unwrap_or_else(|e| e.into_inner()) =
                                 Some(quality);
+                            ceiling_kbps = quality_kbps(quality);
                             // Viewers wait for the new keyframe; drop the old one.
                             last_keyframe = None;
                             for viewer in viewers.values_mut() {
@@ -335,7 +341,8 @@ async fn run(
                         if stats_at.elapsed() >= Duration::from_secs(5) {
                             let connected = viewers.values().filter(|v| v.connected).count();
                             if sent + send_errors > 0 || connected > 0 {
-                                tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, "screen share, last 5 s");
+                                let target_kbps = path_kbps(&viewers);
+                                tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, ?target_kbps, "screen share, last 5 s");
                             }
                             (sent, sent_bytes, send_errors, stats_at) = (0, 0, 0, Instant::now());
                             (sound_sent, sound_errors) = (0, 0);
@@ -387,6 +394,11 @@ async fn run(
                 }
             }
             _ = tick.tick() => {
+                // The slowest viewer's path sets the one encoder's rate.
+                if let Some(source) = &source {
+                    let cap = path_kbps(&viewers).filter(|&k| k < ceiling_kbps).unwrap_or(0);
+                    source.bitrate_cap.store(cap, Ordering::Relaxed);
+                }
                 let mut failed = Vec::new();
                 for (&id, entry) in viewers.iter_mut() {
                     while let Ok(signal) = entry.publisher.signals().try_recv() {
@@ -443,8 +455,33 @@ async fn next_unit(source: &mut Option<Source>) -> Option<Pumped> {
     }
 }
 
-async fn add_viewer(bind: IpAddr, viewer: u16) -> Result<(Publisher, String), ()> {
-    let publisher = Publisher::new(bind).await.map_err(|error| {
+/// The lowest send rate any connected viewer's path supports, if estimated.
+fn path_kbps(viewers: &HashMap<u16, Viewer>) -> Option<u32> {
+    viewers
+        .values()
+        .filter(|v| v.connected)
+        .filter_map(|v| v.publisher.target_kbps())
+        .min()
+}
+
+fn quality_kbps(quality: Quality) -> u32 {
+    quality
+        .apply(ts6_capture::CaptureConfig::default())
+        .bitrate_kbps
+}
+
+async fn add_viewer(
+    bind: IpAddr,
+    viewer: u16,
+    ceiling_kbps: u32,
+) -> Result<(Publisher, String), ()> {
+    // MIRAGE_NO_CC=1 turns the adaptive send rate off (a fixed-rate stream).
+    let adaptive = ceiling_kbps > 0 && std::env::var_os("MIRAGE_NO_CC").is_none();
+    let publisher = match adaptive {
+        true => Publisher::adaptive(bind, ceiling_kbps).await,
+        false => Publisher::new(bind).await,
+    }
+    .map_err(|error| {
         tracing::warn!(viewer, %error, "screen share peer could not start");
     })?;
     match publisher.offer().await {
@@ -499,6 +536,8 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
     let keyframe = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let quality_change = Arc::new(std::sync::Mutex::new(None));
+    let bitrate_cap = Arc::new(AtomicU32::new(0));
+    let cap = Arc::clone(&bitrate_cap);
     let (wanted, halt) = (Arc::clone(&keyframe), Arc::clone(&stop));
     let changed = Arc::clone(&quality_change);
     let thread = std::thread::Builder::new()
@@ -525,6 +564,7 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
                 if let Some(quality) = changed.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     capture.set_quality(quality);
                 }
+                capture.set_bitrate_cap(cap.load(Ordering::Relaxed));
                 match capture.units().recv_timeout(Duration::from_millis(100)) {
                     Ok(unit) => match sender.try_send(Pumped::Unit(unit)) {
                         Ok(()) => {}
@@ -557,6 +597,7 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
             units,
             keyframe,
             quality: quality_change,
+            bitrate_cap,
             guard: Some(Box::new(guard)),
         }),
         _ => Err(ShareFailure::Capture),
@@ -611,6 +652,7 @@ mod tests {
             units: units_rx,
             keyframe: Arc::clone(&keyframe),
             quality: Default::default(),
+            bitrate_cap: Default::default(),
             guard: None,
         });
         let worker = ShareWorker::spawn_with(

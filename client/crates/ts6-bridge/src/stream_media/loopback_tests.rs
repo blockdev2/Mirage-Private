@@ -274,6 +274,7 @@ async fn a_mirage_share_carries_its_sound_on_the_stream() {
         units: units_rx,
         keyframe: Arc::new(AtomicBool::new(false)),
         quality: Default::default(),
+        bitrate_cap: Default::default(),
         guard: None,
     });
     let (share_tx, mut share_events) = tokio::sync::mpsc::channel(256);
