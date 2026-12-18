@@ -6,6 +6,7 @@
 //! already-encoded Annex-B H.264, so the encoder can change without touching
 //! the transport.
 
+mod feedback;
 mod peer;
 mod runtime;
 mod sdp;

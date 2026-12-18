@@ -56,6 +56,12 @@ async fn an_adaptive_publisher_streams_and_reports_a_bounded_rate() {
     streams_with(LOCALHOST, publisher, |p| {
         let target = p.target_kbps().expect("an adaptive publisher has a rate");
         assert!((300..=3000).contains(&target), "target {target} kbit/s");
+        // The viewer's transport-cc feedback must reach the estimator, or the
+        // rate can never follow the path (it would sit at the ceiling forever).
+        assert!(
+            p.feedback_packets() > 0,
+            "the viewer's congestion feedback never arrived"
+        );
     })
     .await;
 }
@@ -105,6 +111,9 @@ async fn streams_with(bind: IpAddr, mut publisher: Publisher, check: impl Fn(&Pu
         viewer.packets()
     );
     check(&publisher);
+    // The log's path line: candidate kinds and round trip, never an address.
+    let path = publisher.path_summary().await.expect("a nominated pair");
+    assert!(path.contains(" host ") && path.contains("rtt"), "{path}");
     publisher.close().await;
     viewer.close().await;
 }
