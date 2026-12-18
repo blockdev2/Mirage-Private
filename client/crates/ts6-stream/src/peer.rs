@@ -4,10 +4,11 @@
 //! they are given (loopback in tests; the machine's address in real use).
 //! Nothing here logs SDP, ICE candidates or addresses.
 
+use crate::feedback::{is_keyframe_request, KeyframeForwarder};
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
 use anyhow::{anyhow, bail, Context, Result};
-use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry};
+use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -32,11 +33,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
-use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCPeerConnectionIceEvent,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, RTCStatsReportEntry, StatsSelector,
 };
 
 /// Pending signals the caller has not collected yet. A peer that outruns its
@@ -263,6 +264,8 @@ pub fn usable_host_address(ip: IpAddr) -> bool {
 struct ReportingEstimator {
     inner: Gcc,
     target_bps: Arc<AtomicU64>,
+    /// Packets the viewer has reported on: zero means no feedback arrives.
+    reported: Arc<AtomicU64>,
 }
 
 impl ReportingEstimator {
@@ -274,6 +277,8 @@ impl ReportingEstimator {
 
 impl BandwidthEstimator for ReportingEstimator {
     fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
+        self.reported
+            .fetch_add(reports.len() as u64, Ordering::Relaxed);
         self.inner.on_reports(now, reports);
         self.publish();
     }
@@ -300,6 +305,7 @@ async fn connect(
     media: MediaEngine,
     shared: Shared,
     estimator: Option<ReportingEstimator>,
+    forward_keyframe_requests: bool,
 ) -> Result<Arc<dyn PeerConnection>> {
     let mut media = media;
     let base = match estimator {
@@ -314,8 +320,12 @@ async fn connect(
         .map_err(|_| anyhow!("cannot register congestion control"))?,
         None => Registry::new(),
     };
-    let registry = register_default_interceptors(base, &mut media)
+    let mut registry = register_default_interceptors(base, &mut media)
         .map_err(|_| anyhow!("cannot register interceptors"))?;
+    if forward_keyframe_requests {
+        // Application-most, so every other interceptor has seen the RTCP first.
+        registry = registry.with(Slot::from(14_000), KeyframeForwarder::default());
+    }
     let runtime = media_runtime().ok_or_else(|| anyhow!("no async runtime available"))?;
     let connection = PeerConnectionBuilder::new()
         .with_configuration(configuration(bind))
@@ -348,6 +358,12 @@ pub struct Publisher {
     connected: Arc<AtomicBool>,
     /// The congestion estimate in bit/s; 0 when this peer does not estimate.
     target_bps: Arc<AtomicU64>,
+    /// Packets the viewer's feedback has covered so far.
+    reported: Arc<AtomicU64>,
+    /// Set when the viewer asked for a keyframe (PLI or FIR).
+    keyframe_wanted: Arc<AtomicBool>,
+    /// Ends the task that reads the viewer's keyframe requests.
+    closed: Arc<AtomicBool>,
 }
 
 impl Publisher {
@@ -366,12 +382,14 @@ impl Publisher {
 
     async fn build(bind: IpAddr, ceiling_kbps: Option<u32>) -> Result<Self> {
         let target_bps = Arc::new(AtomicU64::new(0));
+        let reported = Arc::new(AtomicU64::new(0));
         let estimator = ceiling_kbps.map(|ceiling| {
             let ceiling = f64::from(ceiling.max(300)) * 1000.0;
             target_bps.store(ceiling as u64, Ordering::Relaxed);
             ReportingEstimator {
                 inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0, ceiling),
                 target_bps: Arc::clone(&target_bps),
+                reported: Arc::clone(&reported),
             }
         });
         let mut media = MediaEngine::default();
@@ -388,7 +406,7 @@ impl Publisher {
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
         };
-        let connection = connect(bind, media, shared, estimator).await?;
+        let connection = connect(bind, media, shared, estimator, true).await?;
         let ssrc = rand_ssrc();
         let track = Arc::new(
             TrackLocalStaticSample::new(
@@ -414,6 +432,31 @@ impl Publisher {
             .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
             .await
             .context("cannot add the video track")?;
+        // Keyframe requests reach the application through `KeyframeForwarder`.
+        // The wait is bounded so that closing never waits on the track's lock.
+        let keyframe_wanted = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        {
+            let (track, wanted, closed) = (
+                Arc::clone(&track),
+                Arc::clone(&keyframe_wanted),
+                Arc::clone(&closed),
+            );
+            tokio::spawn(async move {
+                while !closed.load(Ordering::Acquire) {
+                    match tokio::time::timeout(Duration::from_millis(250), track.poll()).await {
+                        Ok(Some(TrackLocalEvent::OnRtcpPacket(packets))) => {
+                            if packets.iter().any(|p| is_keyframe_request(p.as_ref())) {
+                                wanted.store(true, Ordering::Release);
+                            }
+                        }
+                        // Not bound yet (no answer) or unbound: look again shortly.
+                        Ok(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+                        Err(_) => {}
+                    }
+                }
+            });
+        }
         // Like the official publisher: video then a send-only Opus audio
         // section in the same stream. Nothing goes out on it unless the share
         // sends the computer's sound.
@@ -461,7 +504,65 @@ impl Publisher {
             signals,
             connected,
             target_bps,
+            reported,
+            keyframe_wanted,
+            closed,
         })
+    }
+
+    /// Packets the viewer's congestion feedback has covered; 0 on a peer
+    /// without congestion control, or when the viewer sends no feedback.
+    pub fn feedback_packets(&self) -> u64 {
+        self.reported.load(Ordering::Relaxed)
+    }
+
+    /// The path media takes, for the log: candidate kinds, address families,
+    /// whether either end is a VPN/carrier-NAT address (100.64.0.0/10), and the
+    /// round trip. Never an address.
+    pub async fn path_summary(&self) -> Option<String> {
+        let report = self
+            .connection
+            .get_stats(Instant::now(), StatsSelector::None)
+            .await;
+        let (mut pair, mut locals, mut remotes) = (None, Vec::new(), Vec::new());
+        for entry in report.iter() {
+            match entry {
+                RTCStatsReportEntry::IceCandidatePair(p) if p.nominated => pair = Some(p),
+                RTCStatsReportEntry::LocalCandidate(c) => locals.push(c),
+                RTCStatsReportEntry::RemoteCandidate(c) => remotes.push(c),
+                _ => {}
+            }
+        }
+        let pair = pair?;
+        let describe = |list: &[&rtc::statistics::stats::ice_candidate::RTCIceCandidateStats],
+                        id: &str| {
+            let c = list.iter().find(|c| c.stats.id.ends_with(id))?;
+            let ip = c.address.as_deref().and_then(|a| a.parse::<IpAddr>().ok());
+            let family = match ip {
+                Some(IpAddr::V6(_)) => "ipv6",
+                Some(IpAddr::V4(_)) => "ipv4",
+                None => "other",
+            };
+            let shared_range = matches!(ip, Some(IpAddr::V4(v4)) if v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]));
+            Some(format!(
+                "{} {} {}{}",
+                c.protocol,
+                c.candidate_type,
+                family,
+                if shared_range { " (100.64/10)" } else { "" }
+            ))
+        };
+        Some(format!(
+            "local {}, remote {}, rtt {:.0} ms",
+            describe(&locals, &pair.local_candidate_id)?,
+            describe(&remotes, &pair.remote_candidate_id)?,
+            pair.current_round_trip_time * 1000.0
+        ))
+    }
+
+    /// Whether the viewer asked for a keyframe since the last call.
+    pub fn take_keyframe_request(&self) -> bool {
+        self.keyframe_wanted.swap(false, Ordering::AcqRel)
     }
 
     /// The send rate the path looks able to carry, in kbit/s; `None` for a
@@ -592,6 +693,7 @@ impl Publisher {
     }
 
     pub async fn close(&self) {
+        self.closed.store(true, Ordering::Release);
         let _ = self.connection.close().await;
     }
 }
@@ -627,7 +729,7 @@ impl Viewer {
             packets: Arc::clone(&packets),
         };
         Ok(Self {
-            connection: connect(bind, media, shared, None).await?,
+            connection: connect(bind, media, shared, None, false).await?,
             remote: Remote::default(),
             signals,
             packets,

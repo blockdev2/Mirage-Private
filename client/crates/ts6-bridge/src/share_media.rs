@@ -343,6 +343,10 @@ async fn run(
                             if sent + send_errors > 0 || connected > 0 {
                                 let target_kbps = path_kbps(&viewers);
                                 tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, ?target_kbps, "screen share, last 5 s");
+                                for (id, entry) in viewers.iter().filter(|(_, v)| v.connected) {
+                                    let path = entry.publisher.path_summary().await;
+                                    tracing::info!(viewer = id, feedback = entry.publisher.feedback_packets(), ?path, "screen share path");
+                                }
                             }
                             (sent, sent_bytes, send_errors, stats_at) = (0, 0, 0, Instant::now());
                             (sound_sent, sound_errors) = (0, 0);
@@ -398,6 +402,15 @@ async fn run(
                 if let Some(source) = &source {
                     let cap = path_kbps(&viewers).filter(|&k| k < ceiling_kbps).unwrap_or(0);
                     source.bitrate_cap.store(cap, Ordering::Relaxed);
+                    // A viewer that lost frames asks for a new picture (PLI/FIR).
+                    // Every viewer gets that keyframe; it is one unit.
+                    let asked = viewers
+                        .values()
+                        .filter(|v| v.connected)
+                        .fold(false, |any, v| v.publisher.take_keyframe_request() | any);
+                    if asked {
+                        source.keyframe.store(true, Ordering::Release);
+                    }
                 }
                 let mut failed = Vec::new();
                 for (&id, entry) in viewers.iter_mut() {
