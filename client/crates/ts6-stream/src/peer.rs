@@ -225,18 +225,22 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
 ///
 /// - IPv6 is included: the official client (libwebrtc) offers IPv6 candidates,
 ///   and between homes behind carrier-grade NAT it is often the only direct path.
-/// - VPN tunnels such as Tailscale (100.64.0.0/10, IPv6 ULA) are kept: two
-///   friends on one tailnet may have no other path between them.
+/// - VPN tunnels such as Tailscale are left out when another address exists
+///   (see [`pick_addrs`]); `MIRAGE_STREAM_VPN=1` keeps them.
 /// - Loopback and link-local addresses reach no remote peer.
 pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
     if bind != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
         return vec![SocketAddr::new(bind, 0).to_string()];
     }
-    let mut addrs: Vec<String> = rtc::shared::ifaces::ifaces()
+    let ips: Vec<IpAddr> = rtc::shared::ifaces::ifaces()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
         .filter(|ip| usable_host_address(*ip))
+        .collect();
+    let keep_vpn = std::env::var_os("MIRAGE_STREAM_VPN").is_some();
+    let mut addrs: Vec<String> = pick_addrs(ips, keep_vpn)
+        .into_iter()
         .map(|ip| SocketAddr::new(ip, 0).to_string())
         .collect();
     addrs.dedup();
@@ -245,6 +249,28 @@ pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
         addrs.push(SocketAddr::new(bind, 0).to_string());
     }
     addrs
+}
+
+/// Tailscale's addresses: 100.64.0.0/10 and fd7a:115c:a1e0::/48.
+pub fn is_vpn_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]),
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// Leaves VPN addresses out unless they are all there is (or `keep_vpn`).
+///
+/// Two Mirage peers on one tailnet both offered their Tailscale address and
+/// ICE chose it (a friend's 0.2.7 log: "host (100.64/10)" at both ends), so
+/// the share went through the tunnel, often through Tailscale's rate-limited
+/// relays: the viewer lost most packets and the picture was unwatchable, while
+/// the official client (libwebrtc ranks VPNs last) went over the internet.
+pub fn pick_addrs(ips: Vec<IpAddr>, keep_vpn: bool) -> Vec<IpAddr> {
+    if keep_vpn || ips.iter().all(|ip| is_vpn_address(*ip)) {
+        return ips;
+    }
+    ips.into_iter().filter(|ip| !is_vpn_address(*ip)).collect()
 }
 
 /// Whether a local address can carry a stream to another home.
@@ -817,6 +843,28 @@ mod configuration_tests {
 #[cfg(test)]
 mod addr_tests {
     use super::*;
+
+    #[test]
+    fn vpn_addresses_are_left_out_unless_they_are_all_there_is() {
+        let ip = |t: &str| t.parse::<IpAddr>().unwrap();
+        let mixed = vec![
+            ip("100.64.15.101"),
+            ip("192.168.8.8"),
+            ip("fd7a:115c:a1e0::1"),
+            ip("2804::1"),
+        ];
+        assert_eq!(
+            pick_addrs(mixed.clone(), false),
+            vec![ip("192.168.8.8"), ip("2804::1")]
+        );
+        assert_eq!(pick_addrs(mixed.clone(), true), mixed);
+        assert_eq!(
+            pick_addrs(vec![ip("100.100.1.1")], false),
+            vec![ip("100.100.1.1")]
+        );
+        assert!(!is_vpn_address(ip("100.128.0.1")));
+        assert!(!is_vpn_address(ip("fd00::1")));
+    }
 
     #[test]
     fn loopback_and_link_local_addresses_are_left_out() {
