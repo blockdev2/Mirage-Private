@@ -8,7 +8,9 @@ use crate::feedback::{is_keyframe_request, KeyframeForwarder};
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
 use anyhow::{anyhow, bail, Context, Result};
-use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
+use rtc::interceptor::{
+    BandwidthEstimator, EstimatorStats, Gcc, PacerBuilder, PacketReport, Registry, Slot,
+};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -354,6 +356,9 @@ impl BandwidthEstimator for ReportingEstimator {
 
 /// Bounds of the send-rate estimate, in kbit/s.
 const MIN_TARGET_KBPS: f64 = 300.0;
+/// What the path may carry, over what the picture may use: room for the sound,
+/// packet headers and retransmissions, so the pacer's queue always drains.
+const PACING_HEADROOM: f64 = 1.5;
 
 async fn connect(
     bind: IpAddr,
@@ -366,13 +371,23 @@ async fn connect(
     let base = match estimator {
         // Send-side congestion control and pacing: the viewer reports arrivals
         // (transport-cc) and the estimate follows the path, like libwebrtc.
-        Some(estimator) => configure_congestion_control(
-            Registry::new(),
-            estimator,
-            CongestionFeedback::Twcc,
-            &mut media,
-        )
-        .map_err(|_| anyhow!("cannot register congestion control"))?,
+        Some(estimator) => {
+            let rate = estimator.target_bitrate();
+            configure_congestion_control(
+                Registry::new(),
+                estimator,
+                CongestionFeedback::Twcc,
+                &mut media,
+            )
+            .map_err(|_| anyhow!("cannot register congestion control"))?
+            // The library's pacer starts at 1 Mbit/s and follows only changes
+            // of the estimate. On a good path the estimate never changes, so
+            // the pacer held a 6 Mbit/s share back and the delay kept growing.
+            .with(
+                Slot::Pacer,
+                PacerBuilder::new().with_target_bitrate(rate).build(),
+            )
+        }
         None => Registry::new(),
     };
     let mut registry = register_default_interceptors(base, &mut media)
@@ -442,10 +457,10 @@ impl Publisher {
         let target_bps = Arc::new(AtomicU64::new(0));
         let reported = Arc::new(AtomicU64::new(0));
         let estimator = ceiling_kbps.map(|ceiling| {
-            let ceiling = f64::from(ceiling.max(300)) * 1000.0;
+            let ceiling = f64::from(ceiling.max(300)) * 1000.0 * PACING_HEADROOM;
             target_bps.store(ceiling as u64, Ordering::Relaxed);
             ReportingEstimator {
-                inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0, ceiling),
+                inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0 * PACING_HEADROOM, ceiling),
                 target_bps: Arc::clone(&target_bps),
                 reported: Arc::clone(&reported),
             }
@@ -630,12 +645,13 @@ impl Publisher {
         self.keyframe_wanted.swap(false, Ordering::AcqRel)
     }
 
-    /// The send rate the path looks able to carry, in kbit/s; `None` for a
+    /// The picture's share of what the path looks able to carry (see
+    /// `PACING_HEADROOM`), in kbit/s; `None` for a
     /// publisher without congestion control.
     pub fn target_kbps(&self) -> Option<u32> {
         match self.target_bps.load(Ordering::Relaxed) {
             0 => None,
-            bps => Some(u32::try_from(bps / 1000).unwrap_or(u32::MAX)),
+            bps => Some((bps as f64 / PACING_HEADROOM / 1000.0).round() as u32),
         }
     }
 

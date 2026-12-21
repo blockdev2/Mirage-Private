@@ -385,3 +385,42 @@ async fn connects_within(publisher: &Publisher, seconds: u64) -> bool {
     }
     false
 }
+
+/// On a good path a busy share's packets must leave as fast as they are made.
+/// The pacer once stayed at the library's 1 Mbit/s: a sixth got out in time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adaptive_publisher_keeps_up_with_a_busy_share() {
+    let mut publisher = Publisher::adaptive(LOCALHOST, 8500).await.unwrap();
+    let mut viewer = Viewer::new(LOCALHOST).await.unwrap();
+    let offer = publisher.offer().await.unwrap();
+    let answer = viewer.accept_offer(&offer).await.unwrap();
+    publisher.apply(Signal::Answer(answer)).await.unwrap();
+    while !publisher.is_connected() {
+        for json in drain(publisher.signals()).await {
+            viewer.apply(Signal::parse(&json).unwrap()).await.unwrap();
+        }
+        for json in drain(viewer.signals()).await {
+            publisher
+                .apply(Signal::parse(&json).unwrap())
+                .await
+                .unwrap();
+        }
+    }
+    // 25 kB thirty times a second: 6 Mbit/s, over 20 packets a frame.
+    let mut sample = synthetic_sample();
+    sample.resize(25_000, 0x5a);
+    let interval = Duration::from_micros(33_333);
+    let mut tick = tokio::time::interval(interval);
+    for _ in 0..90 {
+        tick.tick().await;
+        publisher
+            .send_sample(sample.clone(), interval)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let packets = viewer.packets();
+    publisher.close().await;
+    viewer.close().await;
+    assert!(packets >= 90 * 20, "only {packets} packets arrived in time");
+}
