@@ -309,6 +309,8 @@ pub struct H264Encoder {
     _manager: IMFDXGIDeviceManager,
     events: Option<IMFMediaEventGenerator>,
     frame_100ns: i64,
+    /// The bitrate in force, in kbit/s.
+    bitrate_kbps: u32,
     /// Async: `NeedInput` events not yet answered.
     need_input: u32,
     queued: VecDeque<(Vec<u8>, i64)>,
@@ -347,7 +349,9 @@ impl H264Encoder {
         let mut failures = Vec::new();
         for (index, activate) in candidates.into_iter().enumerate() {
             match configure(&activate, &manager, size, fps, bitrate_kbps) {
-                Ok(configured) => return Ok(configured.finish(activate, manager, fps)),
+                Ok(configured) => {
+                    return Ok(configured.finish(activate, manager, fps, bitrate_kbps))
+                }
                 Err(error) => {
                     // SAFETY: releases the failed activation's object.
                     unsafe {
@@ -361,6 +365,23 @@ impl H264Encoder {
             "no hardware H.264 encoder accepted the capture device ({})",
             failures.join("; ")
         )
+    }
+
+    /// Changes the target bitrate of the running stream (no new keyframe, no
+    /// restart). An encoder that refuses keeps its rate; returns whether it took.
+    pub fn set_bitrate(&mut self, kbps: u32) -> bool {
+        if kbps == self.bitrate_kbps {
+            return true;
+        }
+        let taken = set_codec_u32(
+            &self.transform,
+            &CODECAPI_AVEncCommonMeanBitRate,
+            kbps.saturating_mul(1000),
+        );
+        if taken {
+            self.bitrate_kbps = kbps;
+        }
+        taken
     }
 
     /// The next unit will be an IDR picture (a late viewer, a lost packet).
@@ -525,7 +546,13 @@ struct Configured {
 }
 
 impl Configured {
-    fn finish(self, activate: IMFActivate, manager: IMFDXGIDeviceManager, fps: u32) -> H264Encoder {
+    fn finish(
+        self,
+        activate: IMFActivate,
+        manager: IMFDXGIDeviceManager,
+        fps: u32,
+        bitrate_kbps: u32,
+    ) -> H264Encoder {
         let header = sequence_header(&self.transform);
         H264Encoder {
             transform: self.transform,
@@ -533,6 +560,7 @@ impl Configured {
             _manager: manager,
             events: self.events,
             frame_100ns: 10_000_000 / i64::from(fps),
+            bitrate_kbps,
             need_input: 0,
             queued: VecDeque::new(),
             header,
@@ -571,6 +599,14 @@ fn configure(
         set_codec_bool(&transform, &CODECAPI_AVLowLatencyMode, true);
         set_codec_u32(&transform, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
         set_codec_u32(&transform, &CODECAPI_AVEncMPVGOPSize, fps * GOP_SECONDS);
+        // Constant bitrate: a screen share left on the driver's default can
+        // burst far above the target, which a weak uplink turns into loss.
+        // Encoders may decline; the rate then stays at their own default.
+        set_codec_u32(
+            &transform,
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_CBR.0 as u32,
+        );
 
         let output = media_type(&MFVideoFormat_H264, size, fps)?;
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;

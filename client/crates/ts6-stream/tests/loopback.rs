@@ -46,8 +46,32 @@ async fn viewer_receives_published_video_over_ipv6() {
     streams_between_peers_bound_to(v6).await;
 }
 
+/// The adaptive publisher (send-side congestion control and pacing) still
+/// delivers the picture, and reports a rate within its ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adaptive_publisher_streams_and_reports_a_bounded_rate() {
+    let publisher = Publisher::adaptive(LOCALHOST, 3000)
+        .await
+        .expect("publisher");
+    streams_with(LOCALHOST, publisher, |p| {
+        let target = p.target_kbps().expect("an adaptive publisher has a rate");
+        assert!((300..=3000).contains(&target), "target {target} kbit/s");
+        // The viewer's transport-cc feedback must reach the estimator, or the
+        // rate can never follow the path (it would sit at the ceiling forever).
+        assert!(
+            p.feedback_packets() > 0,
+            "the viewer's congestion feedback never arrived"
+        );
+    })
+    .await;
+}
+
 async fn streams_between_peers_bound_to(bind: IpAddr) {
-    let mut publisher = Publisher::new(bind).await.expect("publisher");
+    let publisher = Publisher::new(bind).await.expect("publisher");
+    streams_with(bind, publisher, |p| assert_eq!(p.target_kbps(), None)).await;
+}
+
+async fn streams_with(bind: IpAddr, mut publisher: Publisher, check: impl Fn(&Publisher)) {
     let mut viewer = Viewer::new(bind).await.expect("viewer");
 
     let offer = publisher.offer().await.expect("offer");
@@ -86,6 +110,10 @@ async fn streams_between_peers_bound_to(bind: IpAddr) {
         "viewer saw {} packets",
         viewer.packets()
     );
+    check(&publisher);
+    // The log's path line: candidate kinds and round trip, never an address.
+    let path = publisher.path_summary().await.expect("a nominated pair");
+    assert!(path.contains(" host ") && path.contains("rtt"), "{path}");
     publisher.close().await;
     viewer.close().await;
 }

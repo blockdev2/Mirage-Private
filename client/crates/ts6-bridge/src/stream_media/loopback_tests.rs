@@ -274,6 +274,7 @@ async fn a_mirage_share_carries_its_sound_on_the_stream() {
         units: units_rx,
         keyframe: Arc::new(AtomicBool::new(false)),
         quality: Default::default(),
+        bitrate_cap: Default::default(),
         guard: None,
     });
     let (share_tx, mut share_events) = tokio::sync::mpsc::channel(256);
@@ -433,10 +434,52 @@ async fn lossy_proxy(
 /// and we must not keep asking the sender for keyframes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_picture_survives_packet_loss() {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let _turn = SERIAL.lock().await;
-    let units = encode_fixture(1280, 720, [80, 180, 20], 90);
     let publisher = ts6_stream::Publisher::new(lan_ipv4()).await.unwrap();
+    let (decoded, lost, publisher) = run_lossy(publisher, 0.2).await;
+    println!("lost {lost} video packets on the way, decoded {decoded} of 180 frames");
+    assert!(lost > 20, "the proxy should have lost packets, lost {lost}");
+    assert!(
+        decoded >= 150,
+        "only {decoded} of 180 frames decoded with 20% loss"
+    );
+    publisher.close().await;
+}
+
+/// The same lossy path with an adaptive publisher: the viewer's feedback must
+/// pull the send rate below its ceiling, and the viewer's keyframe request must
+/// reach the publisher (the share worker turns it into a keyframe).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adaptive_publisher_slows_down_on_a_lossy_path() {
+    let _turn = SERIAL.lock().await;
+    let publisher = ts6_stream::Publisher::adaptive(lan_ipv4(), 4500)
+        .await
+        .unwrap();
+    let (decoded, lost, publisher) = run_lossy(publisher, 0.3).await;
+    let target = publisher.target_kbps().unwrap();
+    println!(
+        "lost {lost}, decoded {decoded}, target {target} kbit/s, feedback {} packets",
+        publisher.feedback_packets()
+    );
+    assert!(
+        publisher.feedback_packets() > 0,
+        "no congestion feedback arrived"
+    );
+    assert!(
+        target < 4500,
+        "the rate stayed at the ceiling: {target} kbit/s"
+    );
+    publisher.close().await;
+}
+
+/// Sends 6 s of video through a proxy that loses `loss` of the packets; returns
+/// the frames decoded, the packets lost and the publisher.
+async fn run_lossy(
+    publisher: ts6_stream::Publisher,
+    loss: f64,
+) -> (u64, u64, ts6_stream::Publisher) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let units = encode_fixture(1280, 720, [80, 180, 20], 90);
     let offer = publisher.offer().await.unwrap();
     let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
     let worker = StreamWorker::spawn(event_tx).unwrap();
@@ -471,7 +514,7 @@ async fn the_picture_survives_packet_loss() {
                     }
                     proxied = true;
                     let viewer_at = std::net::SocketAddr::new(fields[4].parse().unwrap(), fields[5].parse().unwrap());
-                    let via = lossy_proxy(viewer_at, 0.2, Arc::clone(&armed), Arc::clone(&lost)).await;
+                    let via = lossy_proxy(viewer_at, loss, Arc::clone(&armed), Arc::clone(&lost)).await;
                     let rewritten = candidate
                         .replacen(fields[4], &via.ip().to_string(), 1)
                         .replacen(&format!(" {} typ", fields[5]), &format!(" {} typ", via.port()), 1);
@@ -510,15 +553,9 @@ async fn the_picture_survives_packet_loss() {
     let (end_seq, _) = frames().latest(0).unwrap();
     let decoded = end_seq - start_seq;
     let lost = lost.load(Ordering::Relaxed);
-    println!("lost {lost} video packets on the way, decoded {decoded} of 180 frames");
-    assert!(lost > 20, "the proxy should have lost packets, lost {lost}");
-    assert!(
-        decoded >= 150,
-        "only {decoded} of 180 frames decoded with 20% loss"
-    );
     assert!(worker.send(WorkerCommand::Close).is_ok());
-    publisher.close().await;
     drop(worker);
+    (decoded, lost, publisher)
 }
 
 #[tokio::test]
