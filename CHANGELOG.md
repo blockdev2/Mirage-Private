@@ -4,6 +4,14 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Enable Tailscale for new screen-share connections in Settings when a VPN
+  route is needed. The viewer distinguishes connection failure from a
+  connection that never delivers its first picture.
+
+- Screen sharing uses the system capture border on Windows versions where it
+  cannot be hidden. Capture pacing counts from frame start so encoding time
+  does not unnecessarily lower the frame rate.
+
 - Saved servers can now show live channel presence via WebQuery or an opt-in
   audio-free connection. Multiple saved server trees can stay expanded.
 - A local sound plays when another participant starts sharing in your channel.

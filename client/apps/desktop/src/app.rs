@@ -352,6 +352,7 @@ impl App {
         theme::apply(&cc.egui_ctx);
         stream::install_waker(&cc.egui_ctx);
         let store = Store::open();
+        ts6_bridge::set_allow_vpn(store.data.stream_allow_vpn);
         let share_quality = store
             .data
             .share_quality

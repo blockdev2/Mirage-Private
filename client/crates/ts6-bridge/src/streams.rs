@@ -85,8 +85,7 @@ fn reason_code(reason: FailReason) -> &'static str {
         FailReason::Unsupported => "unsupported",
         FailReason::Network => "network",
         FailReason::NoDecoder => "no_decoder",
-        // No picture 20 s after the answer: the media path is blocked.
-        FailReason::Timeout => "network",
+        FailReason::NoPicture => "no_picture",
     }
 }
 
