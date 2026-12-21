@@ -32,7 +32,7 @@ pub enum FailReason {
     Unsupported,
     Network,
     NoDecoder,
-    Timeout,
+    NoPicture,
 }
 
 /// Reports to the session loop.

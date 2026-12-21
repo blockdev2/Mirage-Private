@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -106,8 +106,8 @@ impl Handler {
             self.pipeline = None;
         }
         let config = self.flags.config;
-        let interval = Duration::from_secs(1) / config.fps;
-        if self.last.is_some_and(|at| at.elapsed() < interval) {
+        let now = Instant::now();
+        if !frame_due(self.last, now, config.fps) {
             return Ok(());
         }
         let desc = *frame.desc();
@@ -143,7 +143,8 @@ impl Handler {
         let time = i64::try_from(self.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
         let nv12 = pipeline.converter.convert(frame.as_raw_texture())?;
         let units = pipeline.encoder.encode(nv12, time)?;
-        self.last = Some(Instant::now());
+        // Pace by capture start, so encoding time does not extend the interval.
+        self.last = Some(now);
         for unit in units {
             match self.flags.units.try_send(unit) {
                 Ok(()) => {}
@@ -192,18 +193,30 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 }
 
+fn frame_due(last: Option<Instant>, now: Instant, fps: u32) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1) / fps)
+}
+
+fn border_settings(show: bool, can_hide: bool) -> DrawBorderSettings {
+    if !show && can_hide {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    }
+}
+
 fn launch<T>(item: T, flags: Flags) -> Result<CaptureControl<Handler, anyhow::Error>>
 where
     T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
 {
+    // Some Windows versions support capture but cannot change the privacy
+    // border. Use the system default on those versions for the selected source.
+    let can_hide =
+        !flags.config.border && GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
     let settings = Settings::new(
         item,
         CursorCaptureSettings::WithCursor,
-        if flags.config.border {
-            DrawBorderSettings::Default
-        } else {
-            DrawBorderSettings::WithoutBorder
-        },
+        border_settings(flags.config.border, can_hide),
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
@@ -331,5 +344,38 @@ impl ScreenCapture {
 impl Drop for ScreenCapture {
     fn drop(&mut self) {
         let _ = self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_uses_the_system_border_when_it_cannot_be_hidden() {
+        assert!(matches!(
+            border_settings(false, false),
+            DrawBorderSettings::Default
+        ));
+        assert!(matches!(
+            border_settings(false, true),
+            DrawBorderSettings::WithoutBorder
+        ));
+        assert!(matches!(
+            border_settings(true, true),
+            DrawBorderSettings::Default
+        ));
+    }
+
+    #[test]
+    fn capture_accepts_the_next_frame_at_the_target_cadence() {
+        let captured_at = Instant::now();
+        let interval = Duration::from_secs(1) / 60;
+        assert!(!frame_due(
+            Some(captured_at),
+            captured_at + interval / 2,
+            60
+        ));
+        assert!(frame_due(Some(captured_at), captured_at + interval, 60));
     }
 }

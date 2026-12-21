@@ -61,6 +61,7 @@ struct Active {
     _own: OwnRuntime,
     remote_candidates: usize,
     first_frame_by: Option<tokio::time::Instant>,
+    connected: Arc<AtomicBool>,
 }
 
 pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
@@ -136,8 +137,13 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
             _ = sleep_until(deadline), if deadline.is_some() => {
                 if let Some(current) = active.as_ref() {
                     let stream = current.stream.clone();
+                    let reason = if current.connected.load(Ordering::Relaxed) {
+                        FailReason::NoPicture
+                    } else {
+                        FailReason::Network
+                    };
                     close(&mut active).await;
-                    fail(&events, stream, FailReason::Timeout);
+                    fail(&events, stream, reason);
                 }
             }
         }
@@ -310,7 +316,9 @@ async fn start(
     let decode = spawn_decoder(generation, internal.clone(), Arc::clone(&keyframe))
         .map_err(|_| FailReason::NoDecoder)?;
     VISIBLE.store(true, Ordering::Relaxed);
+    let connected = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(Viewer {
+        connected: Arc::clone(&connected),
         stream: stream.to_owned(),
         generation,
         events: events.clone(),
@@ -319,6 +327,10 @@ async fn start(
         keyframe,
         runtime: Arc::clone(&runtime),
     });
+    let mut addresses = vec!["0.0.0.0:0".to_string()];
+    if ts6_stream::vpn_allowed() && std::net::UdpSocket::bind("[::]:0").is_ok() {
+        addresses.push("[::]:0".into());
+    }
     let peer = PeerConnectionBuilder::new()
         .with_configuration(ts6_stream::configuration(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
         .with_media_engine(engine)
@@ -326,7 +338,7 @@ async fn start(
         .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
         .with_runtime(runtime)
         // Same as 0.2.2: the per-interface list broke watching official clients.
-        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .with_udp_addrs(addresses)
         .build()
         .await
         .map_err(|_| FailReason::Network)?;
@@ -372,6 +384,7 @@ async fn start(
         _own: own,
         remote_candidates: 0,
         first_frame_by: Some(tokio::time::Instant::now() + FIRST_FRAME),
+        connected,
     })
 }
 
@@ -449,6 +462,7 @@ fn is_keyframe(unit: &[u8]) -> bool {
 }
 
 struct Viewer {
+    connected: Arc<AtomicBool>,
     stream: String,
     generation: u64,
     events: Sender<WorkerEvent>,
@@ -480,6 +494,9 @@ impl PeerConnectionEventHandler for Viewer {
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         tracing::info!(?state, "stream viewer connection state");
+        if state == RTCPeerConnectionState::Connected {
+            self.connected.store(true, Ordering::Relaxed);
+        }
         if state == RTCPeerConnectionState::Failed {
             let _ = self
                 .internal
