@@ -120,3 +120,17 @@ client session and continuously polls it on its owning thread. Neither mode
 starts capture, playback, or recording, and WebQuery failures never launch a
 TeamSpeak session automatically. Monitors and credentials are held in memory
 for the current app run; stopping a monitor restores the normal saved view.
+
+### Permission discovery
+
+The desktop's permission overview asks the server for the current identity and
+channel's assignments and displays their origins and flags. Effective values
+are queried with `permget` for the current connection: permission writes are
+shown only when the catalog, the target's needed modify power and the
+permission's grant power can all be established and allow the action. Missing
+or refused values keep the affected control read-only. The catalog's grant
+`i_needed_modify_power_<name>` is checked against `i_permission_modify_power`
+(or `b_permission_modify_power_ignore`), and the target layer's modify power
+is checked against its needed power. Server-supplied per-target hints gate
+channel deletion, participant moderation and channel editing; missing hints
+do not authorize those actions. The server still checks every operation.

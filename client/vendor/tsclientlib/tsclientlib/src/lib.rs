@@ -164,6 +164,7 @@ const RAW_REPLIES: &[&str] = &[
 	"notifychannelpermlist",
 	"notifyclientpermlist",
 	"notifypermissionlist",
+	"notifypermoverview",
 	"notifyservergroupclientlist",
 	"notifyservergrouplist",
 	"notifyservergrouppermlist",

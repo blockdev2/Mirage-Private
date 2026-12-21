@@ -231,6 +231,14 @@ pub enum AdminOp {
     },
     /// Every permission the server knows (name and description).
     PermissionList,
+    PermissionOverview {
+        channel: u64,
+        db_id: u64,
+    },
+    /// Effective permission values for the current connection.
+    PermissionGet {
+        permissions: Vec<String>,
+    },
     ServerGroupPermissions {
         group: u64,
     },
@@ -459,6 +467,21 @@ impl AdminOp {
                 .arg("cid", channel)
                 .arg("cldbid", db_id),
             PermissionList => Request::new("permissionlist").replies(&["notifypermissionlist"]),
+            PermissionOverview { channel, db_id } => Request::new("permoverview")
+                .arg("cid", channel)
+                .arg("cldbid", db_id)
+                .arg("permid", 0)
+                .replies(&["notifypermoverview"]),
+            PermissionGet { permissions } => {
+                if permissions.is_empty() || permissions.len() > 64 {
+                    return Err("between 1 and 64 permission names are required".into());
+                }
+                let mut request = Request::new("permget");
+                for permission in permissions {
+                    request = request.perm(permission)?;
+                }
+                request.replies(&["notifypermget"])
+            }
             ServerGroupPermissions { group } => Request::new("servergrouppermlist")
                 .arg("sgid", group)
                 .arg("-permsid", "")
@@ -567,6 +590,50 @@ pub fn parse_rows(content: &str) -> Vec<Row> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_overview_is_scoped_to_a_channel_and_database_identity() {
+        let request = super::AdminOp::PermissionOverview {
+            channel: 7,
+            db_id: 21,
+        }
+        .request()
+        .unwrap();
+        assert_eq!(request.name, "permoverview");
+        assert_eq!(
+            request.args,
+            vec![
+                ("cid", "7".into()),
+                ("cldbid", "21".into()),
+                ("permid", "0".into())
+            ]
+        );
+        assert_eq!(request.replies, &["notifypermoverview"]);
+    }
+
+    #[test]
+    fn permission_get_batches_valid_names_and_refuses_malformed_ones() {
+        let request = super::AdminOp::PermissionGet {
+            permissions: vec![
+                "i_permission_modify_power".into(),
+                "b_client_ban_create".into(),
+            ],
+        }
+        .request()
+        .unwrap();
+        assert_eq!(request.name, "permget");
+        assert_eq!(request.args.len(), 2);
+        assert_eq!(request.replies, &["notifypermget"]);
+        assert!(super::AdminOp::PermissionGet {
+            permissions: vec![]
+        }
+        .request()
+        .is_err());
+        assert!(super::AdminOp::PermissionGet {
+            permissions: vec!["BAD NAME".into()]
+        }
+        .request()
+        .is_err());
+    }
     use super::*;
 
     fn op(json: &str) -> AdminOp {

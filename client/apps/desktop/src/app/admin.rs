@@ -101,6 +101,36 @@ impl Kind {
         }
     }
 
+    fn own_gate_permission(self) -> &'static str {
+        match self {
+            Kind::Server | Kind::Channel => "i_group_modify_power",
+            Kind::ChannelPerm => "i_channel_permission_modify_power",
+            Kind::ClientPerm => "i_client_permission_modify_power",
+        }
+    }
+
+    fn target_needed_permission(self) -> &'static str {
+        match self {
+            Kind::Server | Kind::Channel => "i_group_needed_modify_power",
+            Kind::ChannelPerm => "i_channel_needed_permission_modify_power",
+            Kind::ClientPerm => "i_client_needed_permission_modify_power",
+        }
+    }
+
+    fn create_permission(self) -> &'static str {
+        match self {
+            Kind::Channel => "b_virtualserver_channelgroup_create",
+            _ => "b_virtualserver_servergroup_create",
+        }
+    }
+
+    fn delete_permission(self) -> &'static str {
+        match self {
+            Kind::Channel => "b_virtualserver_channelgroup_delete",
+            _ => "b_virtualserver_servergroup_delete",
+        }
+    }
+
     /// Group kinds only (the buttons are not shown for the others).
     fn create(self) -> &'static str {
         match self {
@@ -136,6 +166,61 @@ const BAN_CHOICES: [(&str, u64); 4] = [
     ("Para sempre", 0),
 ];
 
+/// Effective powers needed to decide which permission controls may be shown.
+/// A missing or refused value is unknown and keeps the affected control
+/// read-only; it is never treated as zero.
+const BASE_PERMISSIONS: &[&str] = &[
+    "i_permission_modify_power",
+    "b_permission_modify_power_ignore",
+    "i_group_modify_power",
+    "i_channel_permission_modify_power",
+    "i_client_permission_modify_power",
+    "i_group_member_add_power",
+    "i_group_member_remove_power",
+    "b_client_ban_delete",
+    "b_virtualserver_servergroup_create",
+    "b_virtualserver_servergroup_delete",
+    "b_virtualserver_channelgroup_create",
+    "b_virtualserver_channelgroup_delete",
+    "b_channel_create_child",
+    "b_channel_create_permanent",
+    "b_channel_modify_name",
+    "b_channel_modify_topic",
+    "b_channel_modify_password",
+];
+
+/// The grant permission associated with `permission` (see the TeamSpeak
+/// permission model: `b_x` and `i_x` both use `i_needed_modify_power_x`).
+fn grant_permission(permission: &str) -> Option<String> {
+    let suffix = permission
+        .strip_prefix("b_")
+        .or_else(|| permission.strip_prefix("i_"))?;
+    (!suffix.is_empty()).then(|| format!("i_needed_modify_power_{suffix}"))
+}
+
+fn permission_value(rows: &[Row], name: &str) -> Option<i32> {
+    rows.iter()
+        .find(|row| field(row, "permsid") == name)
+        .and_then(|row| field(row, "permvalue").parse().ok())
+}
+
+fn target_needed_power(kind: Kind, rows: &[Row], loaded: bool) -> Option<i32> {
+    loaded.then(|| permission_value(rows, kind.target_needed_permission()).unwrap_or(0))
+}
+
+/// A permission write waiting for the effective powers needed to authorize it.
+pub(super) struct PermissionWrite {
+    kind: Kind,
+    group: u64,
+    permission: String,
+    value: i32,
+    negated: bool,
+    skip: bool,
+    remove: bool,
+    needed_power: i32,
+    target_loaded: bool,
+}
+
 /// What to do with the answer to a request.
 pub(super) enum Purpose {
     /// Say this when it worked.
@@ -146,6 +231,11 @@ pub(super) enum Purpose {
     GroupsChanged(Kind, &'static str),
     Groups(Kind),
     Catalog,
+    OwnPermissions {
+        names: Vec<String>,
+        then: Option<Box<PermissionWrite>>,
+    },
+    MyPermissions(u64),
     GroupPermissions(Kind, u64),
     Bans,
     /// The server's regular groups, for a person's group dialog.
@@ -206,6 +296,9 @@ pub(super) enum AdminDialog {
         /// What the channel had when the dialog opened.
         original_name: String,
         original_topic: String,
+        can_name: bool,
+        can_topic: bool,
+        can_password: bool,
     },
     ChannelDelete {
         id: u64,
@@ -236,6 +329,7 @@ enum Tab {
     ChannelPerms,
     ClientPerms,
     Bans,
+    MyPermissions,
 }
 
 impl Tab {
@@ -246,7 +340,7 @@ impl Tab {
             Tab::ChannelGroups => Some(Kind::Channel),
             Tab::ChannelPerms => Some(Kind::ChannelPerm),
             Tab::ClientPerms => Some(Kind::ClientPerm),
-            Tab::Bans => None,
+            Tab::Bans | Tab::MyPermissions => None,
         }
     }
 }
@@ -256,6 +350,7 @@ pub(super) struct Panel {
     groups: Vec<Row>,
     group: Option<u64>,
     permissions: Vec<Row>,
+    permissions_loaded: bool,
     bans: Vec<Row>,
     filter: String,
     new_name: String,
@@ -280,6 +375,12 @@ pub(super) struct Admin {
     /// Permission id to name, once the server's list was read.
     catalog: HashMap<u32, String>,
     catalog_asked: bool,
+    catalog_loaded: bool,
+    own_permissions: Option<(u64, Result<Vec<Row>, String>)>,
+    /// Effective values returned by `permget`; `None` means the server did
+    /// not give a usable value for that permission.
+    own_values: HashMap<String, Option<i32>>,
+    own_requested: HashSet<String>,
 }
 
 fn field(row: &Row, key: &str) -> String {
@@ -297,6 +398,76 @@ fn missing_permission(raw: &str) -> Option<u32> {
 }
 
 impl Admin {
+    fn own_value(&self, name: &str) -> Option<i32> {
+        self.own_values.get(name).copied().flatten()
+    }
+
+    fn own_true(&self, name: &str) -> bool {
+        self.own_value(name).is_some_and(|value| value > 0)
+    }
+
+    fn catalog_has(&self, name: &str) -> bool {
+        self.catalog.values().any(|known| known == name)
+    }
+
+    /// All server-side conditions on changing a permission value, as far as
+    /// they can be established from `permget`, the target's assignment list
+    /// and the permission catalog. Missing data is denial, not permission.
+    fn can_modify_with(
+        &self,
+        kind: Kind,
+        permission: &str,
+        needed_power: i32,
+        target_loaded: bool,
+    ) -> bool {
+        if !self.catalog_loaded || !target_loaded {
+            return false;
+        }
+        let Some(modify_power) = self.own_value("i_permission_modify_power") else {
+            return false;
+        };
+        let Some(ignore) = self.own_value("b_permission_modify_power_ignore") else {
+            return false;
+        };
+        let Some(grant) = grant_permission(permission) else {
+            return false;
+        };
+        let grant_value = if self.catalog_has(&grant) {
+            match self.own_value(&grant) {
+                Some(value) => value,
+                None => return false,
+            }
+        } else {
+            0
+        };
+        if ignore <= 0 && modify_power < grant_value {
+            return false;
+        }
+        let Some(own_power) = self.own_value(kind.own_gate_permission()) else {
+            return false;
+        };
+        own_power >= needed_power
+    }
+
+    fn can_modify_permission(
+        &self,
+        kind: Kind,
+        permission: &str,
+        rows: &[Row],
+        loaded: bool,
+    ) -> bool {
+        target_needed_power(kind, rows, loaded)
+            .is_some_and(|needed| self.can_modify_with(kind, permission, needed, loaded))
+    }
+
+    fn can_group_power(&self, kind: Kind, rows: &[Row], loaded: bool) -> bool {
+        let Some(needed) = target_needed_power(kind, rows, loaded) else {
+            return false;
+        };
+        self.own_value(kind.own_gate_permission())
+            .is_some_and(|own| own >= needed)
+    }
+
     /// Plain Portuguese for a refusal, naming the permission when known.
     fn explain(&self, raw: &str) -> String {
         if raw.contains("PermissionsClientInsufficient") || raw.contains("Insufficient") {
@@ -349,6 +520,148 @@ impl App {
         });
     }
 
+    fn request_own_permissions(
+        &mut self,
+        requests: &mut Vec<(Purpose, &'static str, Value)>,
+        names: impl IntoIterator<Item = String>,
+    ) {
+        let mut batch = Vec::new();
+        for name in names {
+            if name.is_empty() || self.admin.own_requested.contains(&name) || batch.contains(&name)
+            {
+                continue;
+            }
+            batch.push(name);
+        }
+        for chunk in batch.chunks(64) {
+            let names = chunk.to_vec();
+            for name in &names {
+                self.admin.own_requested.insert(name.clone());
+            }
+            requests.push((
+                Purpose::OwnPermissions {
+                    names: names.clone(),
+                    then: None,
+                },
+                "permission_get",
+                json!({ "permissions": names }),
+            ));
+        }
+    }
+
+    fn request_own_permissions_direct(&mut self, names: &[&str]) {
+        let mut requests = Vec::new();
+        self.request_own_permissions(&mut requests, names.iter().map(|name| (*name).to_owned()));
+        for (purpose, action, args) in requests {
+            self.admin_send(purpose, action, args);
+        }
+    }
+
+    fn refresh_own_permissions(&mut self) {
+        self.admin.own_values.clear();
+        self.admin.own_requested.clear();
+        self.request_own_permissions_direct(BASE_PERMISSIONS);
+    }
+
+    fn plan_permission_write(
+        &mut self,
+        requests: &mut Vec<(Purpose, &'static str, Value)>,
+        write: PermissionWrite,
+    ) {
+        if !self.admin.catalog_loaded || !write.target_loaded {
+            self.toast(
+                "Ainda não foi possível confirmar suas permissões para esta alteração.",
+                true,
+            );
+            return;
+        }
+        let mut missing = Vec::new();
+        for name in BASE_PERMISSIONS {
+            if !self.admin.own_requested.contains(*name) {
+                missing.push((*name).to_owned());
+            }
+        }
+        if let Some(grant) = grant_permission(&write.permission) {
+            if self.admin.catalog_has(&grant) && !self.admin.own_requested.contains(&grant) {
+                missing.push(grant);
+            }
+        }
+        if !missing.is_empty() {
+            for name in &missing {
+                self.admin.own_requested.insert(name.clone());
+            }
+            let chunks: Vec<&[String]> = missing.chunks(64).collect();
+            let last = chunks.len().saturating_sub(1);
+            let mut write = Some(write);
+            for (index, chunk) in chunks.into_iter().enumerate() {
+                let names = chunk.to_vec();
+                requests.push((
+                    Purpose::OwnPermissions {
+                        names: names.clone(),
+                        then: if index == last {
+                            write.take().map(Box::new)
+                        } else {
+                            None
+                        },
+                    },
+                    "permission_get",
+                    json!({ "permissions": names }),
+                ));
+            }
+            return;
+        }
+        self.finish_permission_write(write);
+    }
+
+    fn finish_permission_write(&mut self, write: PermissionWrite) {
+        if !self.admin.can_modify_with(
+            write.kind,
+            &write.permission,
+            write.needed_power,
+            write.target_loaded,
+        ) {
+            self.toast(
+                "Sem permissão confirmada para alterar esta permissão.",
+                true,
+            );
+            return;
+        }
+        if !write.remove
+            && self
+                .admin
+                .own_value("b_permission_modify_power_ignore")
+                .unwrap_or(0)
+                <= 0
+            && self
+                .admin
+                .own_value("i_permission_modify_power")
+                .is_none_or(|power| write.value > power)
+        {
+            self.toast("O valor pedido supera o seu poder de modificação.", true);
+            return;
+        }
+        let mut args = json!({ "permission": write.permission });
+        args[write.kind.subject_key()] = write.group.into();
+        let action = if write.remove {
+            write.kind.remove_permission()
+        } else {
+            args["value"] = write.value.into();
+            if write.kind == Kind::Server {
+                args["negated"] = write.negated.into();
+            }
+            if matches!(write.kind, Kind::Server | Kind::ClientPerm) {
+                args["skip"] = write.skip.into();
+            }
+            write.kind.set_permission()
+        };
+        let text = if write.remove {
+            "Permissão removida."
+        } else {
+            "Permissão alterada."
+        };
+        self.admin_send(Purpose::Edited(write.kind, write.group, text), action, args);
+    }
+
     fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.admin.toast = Some(Toast {
             text: text.into(),
@@ -367,6 +680,39 @@ impl App {
         let Some(purpose) = self.admin.pending.remove(request_id) else {
             return;
         };
+        if let Purpose::OwnPermissions { names, then } = purpose {
+            let failed = error.is_some();
+            let mut found = HashMap::new();
+            if !failed {
+                for row in &rows {
+                    if let (Some(name), Some(value)) = (
+                        row.get("permsid"),
+                        field(row, "permvalue").parse::<i32>().ok(),
+                    ) {
+                        found.insert(name.clone(), value);
+                    }
+                }
+            }
+            for name in names {
+                let value = if failed {
+                    None
+                } else {
+                    found.get(&name).copied()
+                };
+                self.admin.own_values.insert(name, value);
+            }
+            if let Some(write) = then {
+                self.finish_permission_write(*write);
+            }
+            return;
+        }
+        if let Purpose::MyPermissions(channel) = purpose {
+            self.admin.own_permissions = Some((
+                channel,
+                error.map_or_else(|| Ok(rows), |raw| Err(self.admin.explain(&raw))),
+            ));
+            return;
+        }
         if let Some(raw) = error {
             let text = self.admin.explain(&raw);
             // An empty list comes back as an error on some servers.
@@ -391,11 +737,16 @@ impl App {
             Purpose::Done(text) => self.toast(text, false),
             Purpose::Edited(kind, group, text) => {
                 self.toast(text, false);
+                if let Some(panel) = self.admin.panel.as_mut().filter(|p| p.group == Some(group)) {
+                    panel.permissions.clear();
+                    panel.permissions_loaded = false;
+                }
                 self.admin_send(
                     Purpose::GroupPermissions(kind, group),
                     kind.permissions(),
                     kind.subject(group),
                 );
+                self.refresh_own_permissions();
             }
             Purpose::GroupsChanged(kind, text) => {
                 self.toast(text, false);
@@ -422,6 +773,7 @@ impl App {
             groups: Vec::new(),
         });
         self.admin_send(Purpose::ChannelGroupList, "channel_groups", json!({}));
+        self.request_own_permissions_direct(BASE_PERMISSIONS);
     }
 
     /// Opens the group dialog of one person and asks for what it shows.
@@ -438,6 +790,7 @@ impl App {
             "client_server_groups",
             json!({ "db_id": db_id }),
         );
+        self.request_own_permissions_direct(BASE_PERMISSIONS);
     }
 
     fn fill(&mut self, purpose: Purpose, rows: Vec<Row>) {
@@ -451,6 +804,7 @@ impl App {
                         Some((id, name.clone()))
                     })
                     .collect();
+                self.admin.catalog_loaded = !self.admin.catalog.is_empty();
             }
             Purpose::Groups(kind) => {
                 // An answer for the other kind of group arrived after a tab change.
@@ -486,6 +840,7 @@ impl App {
                     if panel.group == Some(group) {
                         panel.permissions = rows;
                         panel.permissions.sort_by_key(|p| field(p, "permsid"));
+                        panel.permissions_loaded = true;
                     }
                 }
             }
@@ -529,12 +884,23 @@ impl App {
             Purpose::Done(_)
             | Purpose::Edited(..)
             | Purpose::GroupsChanged(..)
-            | Purpose::MemberChanged(..) => {}
+            | Purpose::MemberChanged(..)
+            | Purpose::OwnPermissions { .. }
+            | Purpose::MyPermissions(_) => {}
         }
     }
 
     /// The right-click menu of a channel: create a subchannel, edit, delete.
     pub(super) fn channel_menu(&mut self, response: &egui::Response, channel: &ChannelInfo) {
+        self.request_own_permissions_direct(BASE_PERMISSIONS);
+        let hints = channel.permission_hints.unwrap_or(0);
+        let can_name = self.admin.own_true("b_channel_modify_name");
+        let can_topic = self.admin.own_true("b_channel_modify_topic");
+        let can_password = self.admin.own_true("b_channel_modify_password");
+        let can_edit = hints & 2 != 0 && (can_name || can_topic || can_password);
+        let can_create_top = self.admin.own_true("b_channel_create_permanent");
+        let can_create_child = can_create_top && self.admin.own_true("b_channel_create_child");
+        let can_delete = hints & 8 != 0;
         let mut chosen: Option<AdminDialog> = None;
         let mut permissions_of: Option<u64> = None;
         egui::Popup::context_menu(response).show(|ui| {
@@ -543,7 +909,7 @@ impl App {
                 permissions_of = Some(channel.id);
                 ui.close();
             }
-            if menu_item(ui, icon::PLUS, "Criar subcanal").clicked() {
+            if can_create_child && menu_item(ui, icon::PLUS, "Criar subcanal").clicked() {
                 chosen = Some(AdminDialog::ChannelCreate {
                     parent: Some(channel.id),
                     parent_name: Some(channel.name.clone()),
@@ -552,7 +918,7 @@ impl App {
                 });
                 ui.close();
             }
-            if menu_item(ui, icon::PLUS, "Criar canal no topo").clicked() {
+            if can_create_top && menu_item(ui, icon::PLUS, "Criar canal no topo").clicked() {
                 chosen = Some(AdminDialog::ChannelCreate {
                     parent: None,
                     parent_name: None,
@@ -561,7 +927,7 @@ impl App {
                 });
                 ui.close();
             }
-            if menu_item(ui, icon::PENCIL, "Editar canal").clicked() {
+            if can_edit && menu_item(ui, icon::PENCIL, "Editar canal").clicked() {
                 chosen = Some(AdminDialog::ChannelEdit {
                     id: channel.id,
                     name: channel.name.clone(),
@@ -569,10 +935,14 @@ impl App {
                     password: String::new(),
                     original_name: channel.name.clone(),
                     original_topic: channel.topic.clone().unwrap_or_default(),
+                    can_name,
+                    can_topic,
+                    can_password,
                 });
                 ui.close();
             }
-            if menu_item(ui, icon::TRASH, "Excluir canal").clicked() {
+            // ChannelPermissionHint::Delete is specific to this channel.
+            if can_delete && menu_item(ui, icon::TRASH, "Excluir canal").clicked() {
                 chosen = Some(AdminDialog::ChannelDelete {
                     id: channel.id,
                     name: channel.name.clone(),
@@ -595,6 +965,7 @@ impl App {
             groups: Vec::new(),
             group: None,
             permissions: Vec::new(),
+            permissions_loaded: false,
             bans: Vec::new(),
             filter: String::new(),
             new_name: String::new(),
@@ -606,6 +977,7 @@ impl App {
             self.admin.catalog_asked = true;
             self.admin_send(Purpose::Catalog, "permission_list", json!({}));
         }
+        self.request_own_permissions_direct(BASE_PERMISSIONS);
     }
 
     /// Opens the window on the permissions of one channel or person.
@@ -619,6 +991,8 @@ impl App {
         if let Some(panel) = self.admin.panel.as_mut() {
             panel.tab = tab;
             panel.group = Some(id);
+            panel.permissions.clear();
+            panel.permissions_loaded = false;
         }
         self.admin_send(
             Purpose::GroupPermissions(kind, id),
@@ -690,6 +1064,17 @@ impl App {
                     .as_ref()
                     .and_then(|s| s.clients.iter().find(|c| c.db_id == *db_id))
                     .map(|c| c.channel_group);
+                let add_power = self.admin.own_value("i_group_member_add_power");
+                let remove_power = self.admin.own_value("i_group_member_remove_power");
+                let current_remove_needed = current
+                    .and_then(|id| {
+                        groups
+                            .iter()
+                            .find(|group| number(group, "cgid") == Some(id))
+                    })
+                    .and_then(|group| number(group, "n_member_removep"))
+                    .and_then(|value| i32::try_from(value).ok())
+                    .unwrap_or(0);
                 dialog_window(ctx, &format!("Grupo de {name} no canal"), |ui| {
                     ui.set_min_width(300.0);
                     if groups.is_empty() {
@@ -705,16 +1090,27 @@ impl App {
                                     continue;
                                 };
                                 let chosen = current == Some(id);
-                                if ui.radio(chosen, label).clicked() && !chosen {
-                                    send = Some((
-                                        Purpose::Done("Grupo no canal alterado."),
-                                        "set_channel_group",
-                                        json!({
-                                            "group": id,
-                                            "channel": *channel,
-                                            "db_id": *db_id,
-                                        }),
-                                    ));
+                                let needed_add = number(group, "n_member_addp")
+                                    .and_then(|value| i32::try_from(value).ok())
+                                    .unwrap_or(0);
+                                let allowed = add_power.is_some_and(|p| p >= needed_add)
+                                    && remove_power.is_some_and(|p| p >= current_remove_needed);
+                                if chosen {
+                                    let _ = ui.radio(true, &label);
+                                } else if allowed {
+                                    if ui.radio(false, &label).clicked() {
+                                        send = Some((
+                                            Purpose::Done("Grupo no canal alterado."),
+                                            "set_channel_group",
+                                            json!({
+                                                "group": id,
+                                                "channel": *channel,
+                                                "db_id": *db_id,
+                                            }),
+                                        ));
+                                    }
+                                } else {
+                                    ui.label(format!("{label} — somente leitura"));
                                 }
                             }
                         });
@@ -730,6 +1126,8 @@ impl App {
                 groups,
                 member,
             } => {
+                let add_power = self.admin.own_value("i_group_member_add_power");
+                let remove_power = self.admin.own_value("i_group_member_remove_power");
                 dialog_window(ctx, &format!("Grupos de {name}"), |ui| {
                     ui.set_min_width(300.0);
                     match member {
@@ -747,7 +1145,26 @@ impl App {
                                             continue;
                                         };
                                         let mut on = member.contains(&id);
-                                        if ui.checkbox(&mut on, label).changed() {
+                                        let needed = if on {
+                                            number(group, "n_member_removep")
+                                        } else {
+                                            number(group, "n_member_addp")
+                                        }
+                                        .and_then(|value| i32::try_from(value).ok())
+                                        .unwrap_or(0);
+                                        let allowed = if on {
+                                            remove_power.is_some_and(|p| p >= needed)
+                                        } else {
+                                            add_power.is_some_and(|p| p >= needed)
+                                        };
+                                        if !allowed {
+                                            ui.label(format!(
+                                                "{label}: {} (somente leitura)",
+                                                if on { "sim" } else { "não" }
+                                            ));
+                                            continue;
+                                        }
+                                        if ui.checkbox(&mut on, &label).changed() {
                                             let (action, text) = if on {
                                                 (
                                                     "server_group_add_client",
@@ -892,23 +1309,32 @@ impl App {
                 password,
                 original_name,
                 original_topic,
+                can_name,
+                can_topic,
+                can_password,
             } => {
                 dialog_window(ctx, "Editar canal", |ui| {
-                    ui.label("Nome");
-                    first_field(ui, egui::TextEdit::singleline(name));
+                    if *can_name {
+                        ui.label("Nome");
+                        first_field(ui, egui::TextEdit::singleline(name));
+                    }
                     ui.add_space(8.0);
-                    ui.label("Tópico");
-                    ui.add(egui::TextEdit::singleline(topic).desired_width(f32::INFINITY));
+                    if *can_topic {
+                        ui.label("Tópico");
+                        ui.add(egui::TextEdit::singleline(topic).desired_width(f32::INFINITY));
+                    }
                     ui.add_space(8.0);
-                    ui.label("Nova senha (vazio mantém a atual)");
-                    ui.add(
-                        egui::TextEdit::singleline(password)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
+                    if *can_password {
+                        ui.label("Nova senha (vazio mantém a atual)");
+                        ui.add(
+                            egui::TextEdit::singleline(password)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                     ui.add_space(12.0);
                     let go = buttons(ui, t, t.save, Tone::Primary, &mut keep);
-                    if go && name.trim().is_empty() {
+                    if go && *can_name && name.trim().is_empty() {
                         keep = true; // a channel needs a name
                     } else if go {
                         // Nothing changed: there is nothing to ask the server.
@@ -1031,6 +1457,7 @@ impl App {
                         (Tab::ChannelPerms, "Canais"),
                         (Tab::ClientPerms, "Pessoas"),
                         (Tab::Bans, "Banimentos"),
+                        (Tab::MyPermissions, "Minhas permissões"),
                     ] {
                         if ui.selectable_label(panel.tab == tab, label).clicked()
                             && panel.tab != tab
@@ -1041,10 +1468,11 @@ impl App {
                                 panel.groups.clear();
                                 panel.group = None;
                                 panel.permissions.clear();
+                                panel.permissions_loaded = false;
                                 if kind.is_group() {
                                     requests.push((Purpose::Groups(kind), kind.list(), json!({})));
                                 }
-                            } else {
+                            } else if tab == Tab::Bans {
                                 requests.push((Purpose::Bans, "ban_list", json!({})));
                             }
                         }
@@ -1062,7 +1490,11 @@ impl App {
                     Tab::ClientPerms => {
                         self.groups_tab(ui, &mut panel, &mut requests, Kind::ClientPerm)
                     }
-                    Tab::Bans => bans_tab(ui, &panel, &mut requests),
+                    Tab::Bans => {
+                        let can_remove = self.admin.own_true("b_client_ban_delete");
+                        bans_tab(ui, &panel, &mut requests, can_remove)
+                    }
+                    Tab::MyPermissions => self.my_permissions_tab(ui, &mut requests),
                 }
             });
         for (purpose, action, args) in requests {
@@ -1074,6 +1506,98 @@ impl App {
         if open {
             self.admin.panel = Some(panel);
         }
+    }
+
+    fn my_permissions_tab(
+        &self,
+        ui: &mut egui::Ui,
+        requests: &mut Vec<(Purpose, &'static str, Value)>,
+    ) {
+        let Some(me) = self.snapshot.as_ref().and_then(|snapshot| {
+            snapshot
+                .clients
+                .iter()
+                .find(|client| client.is_self && client.db_id != 0)
+        }) else {
+            ui.label("Sua identidade ainda não está disponível nesta sessão.");
+            return;
+        };
+        ui.label("Permissões atribuídas para o canal atual. A consulta é somente leitura.");
+        let pending = self
+            .admin
+            .pending
+            .values()
+            .any(|purpose| matches!(purpose, Purpose::MyPermissions(_)));
+        if ui
+            .add_enabled(!pending, egui::Button::new("Consultar permissões"))
+            .clicked()
+        {
+            requests.push((
+                Purpose::MyPermissions(me.channel_id),
+                "permission_overview",
+                json!({ "channel": me.channel_id, "db_id": me.db_id }),
+            ));
+        }
+        if pending {
+            ui.label("Consultando o servidor…");
+            return;
+        }
+        let Some((_, result)) = self
+            .admin
+            .own_permissions
+            .as_ref()
+            .filter(|(channel, _)| *channel == me.channel_id)
+        else {
+            return;
+        };
+        let rows = match result {
+            Ok(rows) if rows.is_empty() => {
+                ui.label("O servidor não retornou atribuições.");
+                return;
+            }
+            Ok(rows) => rows,
+            Err(error) => {
+                ui.label(error);
+                return;
+            }
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("my-permission-assignments")
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in [
+                        "Permissão",
+                        "Valor",
+                        "Origem",
+                        "Negar",
+                        "Ignorar sobreposição",
+                    ] {
+                        ui.strong(title);
+                    }
+                    ui.end_row();
+                    for row in rows {
+                        let id = number(row, "p").and_then(|id| u32::try_from(id).ok());
+                        let name = id
+                            .and_then(|id| self.admin.catalog.get(&id))
+                            .cloned()
+                            .unwrap_or_else(|| field(row, "p"));
+                        let source = match number(row, "t") {
+                            Some(0) => "Grupo do servidor",
+                            Some(1) => "Usuário",
+                            Some(2) => "Canal",
+                            Some(3) => "Grupo do canal",
+                            Some(4) => "Usuário no canal",
+                            _ => "Origem desconhecida",
+                        };
+                        ui.label(name);
+                        ui.label(field(row, "v"));
+                        ui.label(source);
+                        ui.label(if field(row, "n") == "1" { "Sim" } else { "—" });
+                        ui.label(if field(row, "s") == "1" { "Sim" } else { "—" });
+                        ui.end_row();
+                    }
+                });
+        });
     }
 
     /// What the left list shows: the server's groups, or the channels or
@@ -1110,12 +1634,46 @@ impl App {
     }
 
     fn groups_tab(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         panel: &mut Panel,
         requests: &mut Vec<(Purpose, &'static str, Value)>,
         kind: Kind,
     ) {
+        let mut needed_names: Vec<String> = BASE_PERMISSIONS
+            .iter()
+            .filter(|name| !self.admin.own_requested.contains(**name))
+            .map(|name| (*name).to_owned())
+            .collect();
+        if self.admin.catalog_loaded {
+            for row in &panel.permissions {
+                let name = field(row, "permsid");
+                if let Some(grant) = grant_permission(&name) {
+                    if self.admin.catalog_has(&grant)
+                        && !self.admin.own_requested.contains(&grant)
+                        && !needed_names.contains(&grant)
+                    {
+                        needed_names.push(grant);
+                    }
+                }
+            }
+        }
+        self.request_own_permissions(requests, needed_names);
+        let needed_power =
+            target_needed_power(kind, &panel.permissions, panel.permissions_loaded).unwrap_or(0);
+        let can_create = self.admin.own_true(kind.create_permission());
+        let can_rename = kind.is_group()
+            && panel.group.is_some()
+            && self
+                .admin
+                .can_group_power(kind, &panel.permissions, panel.permissions_loaded);
+        let can_delete = can_rename && self.admin.own_true(kind.delete_permission());
+        let can_add_any = self.admin.own_value("i_permission_modify_power").is_some()
+            && self
+                .admin
+                .own_value("b_permission_modify_power_ignore")
+                .is_some()
+            && self.admin.own_value(kind.own_gate_permission()).is_some();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(210.0, 380.0),
@@ -1136,31 +1694,33 @@ impl App {
                                     .filter(|g| field(g, "type") == "1")
                                     .map(|g| (id, field(g, "name")))
                             });
-                            ui.horizontal(|ui| {
-                                if kind.is_group() && ui.small_button("Novo").clicked() {
-                                    panel.ask = Some(AdminDialog::GroupName {
-                                        kind,
-                                        id: None,
-                                        name: String::new(),
-                                    });
-                                }
-                                if let Some((id, name)) = &chosen {
-                                    if ui.small_button("Renomear").clicked() {
+                            if kind.is_group() && (can_create || can_rename || can_delete) {
+                                ui.horizontal(|ui| {
+                                    if can_create && ui.small_button("Novo").clicked() {
                                         panel.ask = Some(AdminDialog::GroupName {
                                             kind,
-                                            id: Some(*id),
-                                            name: name.clone(),
+                                            id: None,
+                                            name: String::new(),
                                         });
                                     }
-                                    if ui.small_button("Excluir").clicked() {
-                                        panel.ask = Some(AdminDialog::GroupDelete {
-                                            kind,
-                                            id: *id,
-                                            name: name.clone(),
-                                        });
+                                    if let Some((id, name)) = &chosen {
+                                        if can_rename && ui.small_button("Renomear").clicked() {
+                                            panel.ask = Some(AdminDialog::GroupName {
+                                                kind,
+                                                id: Some(*id),
+                                                name: name.clone(),
+                                            });
+                                        }
+                                        if can_delete && ui.small_button("Excluir").clicked() {
+                                            panel.ask = Some(AdminDialog::GroupDelete {
+                                                kind,
+                                                id: *id,
+                                                name: name.clone(),
+                                            });
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            }
                             if kind.is_group() {
                                 ui.separator();
                             }
@@ -1171,6 +1731,7 @@ impl App {
                                 {
                                     panel.group = Some(id);
                                     panel.permissions.clear();
+                                    panel.permissions_loaded = false;
                                     requests.push((
                                         Purpose::GroupPermissions(kind, id),
                                         kind.permissions(),
@@ -1184,7 +1745,7 @@ impl App {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_min_width(500.0);
-                let Some(group) = panel.group else {
+                if panel.group.is_none() {
                     ui.label(
                         RichText::new(match kind {
                             Kind::Server | Kind::Channel => {
@@ -1196,12 +1757,47 @@ impl App {
                         .color(theme::TEXT_3),
                     );
                     return;
-                };
+                }
+                if !self.admin.catalog_loaded || !panel.permissions_loaded {
+                    ui.label(
+                        RichText::new(if !self.admin.catalog_loaded {
+                            "Lendo a lista de permissões do servidor…"
+                        } else {
+                            "Carregando as permissões deste alvo…"
+                        })
+                        .color(theme::TEXT_3),
+                    );
+                    return;
+                }
+                ui.label(
+                    RichText::new(
+                        "Edição liberada apenas para permissões confirmadas pelo servidor.",
+                    )
+                    .small()
+                    .color(theme::TEXT_3),
+                );
                 ui.horizontal(|ui| {
                     ui.label("Filtrar");
                     ui.add(egui::TextEdit::singleline(&mut panel.filter).desired_width(180.0));
                 });
                 ui.add_space(4.0);
+                let permissions = panel.permissions.clone();
+                let ignore = self
+                    .admin
+                    .own_value("b_permission_modify_power_ignore")
+                    .unwrap_or(0)
+                    > 0;
+                let max_value = if ignore {
+                    i32::MAX
+                } else {
+                    self.admin
+                        .own_value("i_permission_modify_power")
+                        .unwrap_or(0)
+                };
+                let group = panel.group;
+                let Some(group) = group else {
+                    return;
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("admin-perms")
                     .max_height(280.0)
@@ -1211,85 +1807,146 @@ impl App {
                             .num_columns(3)
                             .spacing([12.0, 6.0])
                             .show(ui, |ui| {
-                                for row in &panel.permissions {
+                                for row in &permissions {
                                     let name = field(row, "permsid");
                                     if !filter.is_empty() && !name.to_lowercase().contains(&filter)
                                     {
                                         continue;
                                     }
+                                    let value = field(row, "permvalue");
+                                    let parsed = value.parse::<i32>().ok();
+                                    let can_edit = parsed.is_some()
+                                        && self.admin.can_modify_permission(
+                                            kind,
+                                            &name,
+                                            &panel.permissions,
+                                            panel.permissions_loaded,
+                                        );
+                                    let negated = field(row, "permnegated") == "1";
+                                    let skip = field(row, "permskip") == "1";
                                     ui.label(&name);
-                                    let mut value: i32 =
-                                        field(row, "permvalue").parse().unwrap_or(0);
-                                    let before = value;
-                                    let response = ui.add(egui::DragValue::new(&mut value));
-                                    if value != before
-                                        && (response.drag_stopped() || response.lost_focus())
-                                    {
-                                        // Only server groups have the negated and skip flags.
-                                        let mut args =
-                                            json!({ "permission": name, "value": value });
-                                        args[kind.subject_key()] = group.into();
-                                        // Negated is for server groups; skip also for people.
-                                        if kind == Kind::Server {
-                                            args["negated"] =
-                                                (field(row, "permnegated") == "1").into();
-                                        }
-                                        if matches!(kind, Kind::Server | Kind::ClientPerm) {
-                                            args["skip"] = (field(row, "permskip") == "1").into();
-                                        }
-                                        requests.push((
-                                            Purpose::Edited(kind, group, "Permissão alterada."),
-                                            kind.set_permission(),
-                                            args,
-                                        ));
-                                    }
-                                    if ui.small_button("Remover").clicked() {
-                                        requests.push((
-                                            Purpose::Edited(kind, group, "Permissão removida."),
-                                            kind.remove_permission(),
+                                    if let (true, Some(mut number)) = (can_edit, parsed) {
+                                        if name.starts_with("b_") {
+                                            let mut on = number != 0;
+                                            if ui.checkbox(&mut on, "").changed() {
+                                                number = i32::from(on);
+                                                self.plan_permission_write(
+                                                    requests,
+                                                    PermissionWrite {
+                                                        kind,
+                                                        group,
+                                                        permission: name.clone(),
+                                                        value: number,
+                                                        negated,
+                                                        skip,
+                                                        remove: false,
+                                                        needed_power,
+                                                        target_loaded: panel.permissions_loaded,
+                                                    },
+                                                );
+                                            }
+                                        } else {
+                                            let before = number;
+                                            let response = ui.add(
+                                                egui::DragValue::new(&mut number)
+                                                    .range(i32::MIN..=max_value),
+                                            );
+                                            if number != before
+                                                && (response.drag_stopped()
+                                                    || response.lost_focus())
                                             {
-                                                let mut args = json!({ "permission": name });
-                                                args[kind.subject_key()] = group.into();
-                                                args
-                                            },
-                                        ));
+                                                self.plan_permission_write(
+                                                    requests,
+                                                    PermissionWrite {
+                                                        kind,
+                                                        group,
+                                                        permission: name.clone(),
+                                                        value: number,
+                                                        negated,
+                                                        skip,
+                                                        remove: false,
+                                                        needed_power,
+                                                        target_loaded: panel.permissions_loaded,
+                                                    },
+                                                );
+                                            }
+                                        }
+                                        if ui.small_button("Remover").clicked() {
+                                            self.plan_permission_write(
+                                                requests,
+                                                PermissionWrite {
+                                                    kind,
+                                                    group,
+                                                    permission: name.clone(),
+                                                    value: number,
+                                                    negated,
+                                                    skip,
+                                                    remove: true,
+                                                    needed_power,
+                                                    target_loaded: panel.permissions_loaded,
+                                                },
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(if parsed.is_some() {
+                                            value
+                                        } else {
+                                            "Valor não informado".to_string()
+                                        });
+                                        ui.label(
+                                            RichText::new("Somente leitura")
+                                                .small()
+                                                .color(theme::TEXT_3),
+                                        );
                                     }
                                     ui.end_row();
                                 }
                             });
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut panel.new_name)
-                            .hint_text("nome da permissão, por exemplo b_client_kick_from_channel")
-                            .desired_width(300.0),
-                    );
-                    ui.add(egui::DragValue::new(&mut panel.new_value));
-                    let name = panel.new_name.trim().to_lowercase();
-                    let known = self.admin.catalog.is_empty()
-                        || self.admin.catalog.values().any(|n| *n == name);
-                    let can = !name.is_empty() && known;
-                    if ui.add_enabled(can, egui::Button::new("Definir")).clicked() {
-                        requests.push((
-                            Purpose::Edited(kind, group, "Permissão definida."),
-                            kind.set_permission(),
-                            {
-                                let mut args =
-                                    json!({ "permission": name, "value": panel.new_value });
-                                args[kind.subject_key()] = group.into();
-                                args
-                            },
-                        ));
-                        panel.new_name.clear();
-                    }
-                });
+                if can_add_any {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.new_name)
+                                .hint_text("permissão, por exemplo b_client_ban_create")
+                                .desired_width(300.0),
+                        );
+                        ui.add(egui::DragValue::new(&mut panel.new_value));
+                        let name = panel.new_name.trim().to_lowercase();
+                        let ready = !name.is_empty() && self.admin.catalog_has(&name);
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Definir"))
+                            .clicked()
+                        {
+                            self.plan_permission_write(
+                                requests,
+                                PermissionWrite {
+                                    kind,
+                                    group,
+                                    permission: name,
+                                    value: panel.new_value,
+                                    negated: false,
+                                    skip: false,
+                                    remove: false,
+                                    needed_power,
+                                    target_loaded: panel.permissions_loaded,
+                                },
+                            );
+                            panel.new_name.clear();
+                        }
+                    });
+                }
             });
         });
     }
 }
 
-fn bans_tab(ui: &mut egui::Ui, panel: &Panel, requests: &mut Vec<(Purpose, &'static str, Value)>) {
+fn bans_tab(
+    ui: &mut egui::Ui,
+    panel: &Panel,
+    requests: &mut Vec<(Purpose, &'static str, Value)>,
+    can_remove: bool,
+) {
     if panel.bans.is_empty() {
         ui.label(RichText::new("Nenhum banimento.").color(theme::TEXT_3));
         return;
@@ -1324,13 +1981,21 @@ fn bans_tab(ui: &mut egui::Ui, panel: &Panel, requests: &mut Vec<(Purpose, &'sta
                         })
                         .color(theme::TEXT_3),
                     );
-                    if ui.small_button("Remover").clicked() {
-                        requests.push((
-                            Purpose::Done("Banimento removido."),
-                            "ban_remove",
-                            json!({ "id": id }),
-                        ));
-                        requests.push((Purpose::Bans, "ban_list", json!({})));
+                    if can_remove {
+                        if ui.small_button("Remover").clicked() {
+                            requests.push((
+                                Purpose::Done("Banimento removido."),
+                                "ban_remove",
+                                json!({ "id": id }),
+                            ));
+                            requests.push((Purpose::Bans, "ban_list", json!({})));
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Somente leitura")
+                                .small()
+                                .color(theme::TEXT_3),
+                        );
                     }
                 });
             }
@@ -1427,5 +2092,57 @@ mod tests {
     fn the_ban_lengths_end_with_forever() {
         assert_eq!(BAN_CHOICES[3].1, 0);
         assert!(BAN_CHOICES.windows(2).take(2).all(|w| w[0].1 < w[1].1));
+    }
+
+    #[test]
+    fn permission_grant_names_follow_the_team_speak_rule() {
+        assert_eq!(
+            grant_permission("b_client_ban_create").as_deref(),
+            Some("i_needed_modify_power_client_ban_create")
+        );
+        assert_eq!(
+            grant_permission("i_channel_talk_power").as_deref(),
+            Some("i_needed_modify_power_channel_talk_power")
+        );
+        assert_eq!(grant_permission("unknown"), None);
+    }
+
+    #[test]
+    fn permission_editing_requires_power_grant_and_target_limits() {
+        let mut admin = Admin {
+            catalog_loaded: true,
+            ..Admin::default()
+        };
+        for name in [
+            "b_client_ban_create",
+            "i_needed_modify_power_client_ban_create",
+        ] {
+            admin.catalog.insert(1, name.to_owned());
+        }
+        admin
+            .own_values
+            .insert("i_permission_modify_power".into(), Some(75));
+        admin
+            .own_values
+            .insert("b_permission_modify_power_ignore".into(), Some(0));
+        admin
+            .own_values
+            .insert("i_group_modify_power".into(), Some(75));
+        admin
+            .own_values
+            .insert("i_needed_modify_power_client_ban_create".into(), Some(75));
+        assert!(admin.can_modify_with(Kind::Server, "b_client_ban_create", 50, true));
+        assert!(!admin.can_modify_with(Kind::Server, "b_client_ban_create", 80, true));
+        assert!(!admin.can_modify_with(Kind::Server, "b_client_ban_create", 50, false));
+        admin
+            .own_values
+            .insert("i_needed_modify_power_client_ban_create".into(), Some(80));
+        assert!(!admin.can_modify_with(Kind::Server, "b_client_ban_create", 50, true));
+        admin
+            .own_values
+            .insert("b_permission_modify_power_ignore".into(), Some(1));
+        assert!(admin.can_modify_with(Kind::Server, "b_client_ban_create", 50, true));
+        admin.catalog_loaded = false;
+        assert!(!admin.can_modify_with(Kind::Server, "b_client_ban_create", 50, true));
     }
 }
