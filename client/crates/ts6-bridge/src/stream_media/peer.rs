@@ -334,6 +334,7 @@ async fn start(
     let peer = PeerConnectionBuilder::new()
         .with_configuration(ts6_stream::configuration(IpAddr::V4(Ipv4Addr::UNSPECIFIED)))
         .with_media_engine(engine)
+        .with_setting_engine(ts6_stream::ice_settings())
         .with_interceptor_registry(registry)
         .with_handler(handler as Arc<dyn PeerConnectionEventHandler>)
         .with_runtime(runtime)

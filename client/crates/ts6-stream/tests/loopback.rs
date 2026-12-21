@@ -264,3 +264,124 @@ async fn candidate_timing_with_stun() {
         println!("{:?} {:?}", start.elapsed(), kind);
     }
 }
+
+/// A direct path that only starts carrying packets after four seconds (a router
+/// that opens late, a slow relayed answer) must still connect: the ICE
+/// library's default gives a path up after about 1.6 s, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_path_that_opens_late_still_connects() {
+    let publisher = Publisher::new(LOCALHOST).await.expect("publisher");
+    let mut viewer = Viewer::new(LOCALHOST).await.expect("viewer");
+    let offer = publisher.offer().await.expect("offer");
+    let answer = viewer.accept_offer(&offer).await.expect("answer");
+    publisher.apply(Signal::Answer(answer)).await.unwrap();
+
+    let candidate = match timeout(viewer.signals().recv()).await {
+        Some(Signal::IceCandidate { sdp, .. }) => sdp,
+        other => panic!("expected a candidate, got {other:?}"),
+    };
+    let fields: Vec<&str> = candidate.split(' ').collect();
+    let target: std::net::SocketAddr = format!("{}:{}", fields[4], fields[5]).parse().unwrap();
+
+    // The path: publisher <-> front | back <-> viewer, dropping at first. The
+    // viewer never learns the publisher's candidates, so only the publisher's
+    // own checks can find it.
+    let front = tokio::net::UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+    let back = tokio::net::UdpSocket::bind((LOCALHOST, 0)).await.unwrap();
+    let port = front.local_addr().unwrap().port();
+    let path = tokio::spawn(async move {
+        let opens = std::time::Instant::now() + Duration::from_secs(4);
+        let (mut from_publisher, mut from_viewer) = ([0u8; 2048], [0u8; 2048]);
+        let mut source = None;
+        loop {
+            tokio::select! {
+                Ok((n, from)) = front.recv_from(&mut from_publisher) => {
+                    source = Some(from);
+                    if std::time::Instant::now() >= opens {
+                        let _ = back.send_to(&from_publisher[..n], target).await;
+                    }
+                }
+                Ok((n, _)) = back.recv_from(&mut from_viewer) => {
+                    if let Some(source) = source {
+                        let _ = front.send_to(&from_viewer[..n], source).await;
+                    }
+                }
+            }
+        }
+    });
+    let mut relayed: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+    relayed[5] = port.to_string();
+    publisher
+        .apply(Signal::IceCandidate {
+            sdp: relayed.join(" "),
+            mid: Some("0".into()),
+            m_line: Some(0),
+        })
+        .await
+        .unwrap();
+    let connected = connects_within(&publisher, 12).await;
+    path.abort();
+    publisher.close().await;
+    viewer.close().await;
+    assert!(connected, "the publisher gave the path up too early");
+}
+
+/// With no direct path, the share falls back to Tailscale; until then the
+/// tunnel's addresses are neither offered nor tried. Needs Tailscale running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_vpn_is_the_fallback_when_nothing_else_connects() {
+    let every = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let is_vpn = |signal: &Signal| matches!(signal, Signal::IceCandidate { sdp, .. } if ts6_stream::is_vpn_candidate(sdp));
+    if !ts6_stream::udp_addrs(every)
+        .iter()
+        .any(|a| ts6_stream::is_vpn_address(a.parse::<std::net::SocketAddr>().unwrap().ip()))
+    {
+        eprintln!("no Tailscale on this machine; skipped");
+        return;
+    }
+    let mut publisher = Publisher::new(every).await.expect("publisher");
+    let mut viewer = Viewer::new(every).await.expect("viewer");
+    let offer = publisher.offer().await.expect("offer");
+    let answer = viewer.accept_offer(&offer).await.expect("answer");
+    publisher.apply(Signal::Answer(answer)).await.unwrap();
+
+    // Every direct candidate is lost on the way; the tunnel's are relayed.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    for json in drain(viewer.signals()).await {
+        let signal = Signal::parse(&json).unwrap();
+        if is_vpn(&signal) {
+            publisher.apply(signal).await.unwrap();
+        }
+    }
+    let early = drain(publisher.signals()).await;
+    assert!(!early.is_empty(), "direct candidates go out at once");
+    assert!(!early.iter().any(|j| is_vpn(&Signal::parse(j).unwrap())));
+    assert!(!connects_within(&publisher, 2).await, "the tunnel was used");
+
+    publisher.use_vpn().await;
+    for json in drain(publisher.signals()).await {
+        let signal = Signal::parse(&json).unwrap();
+        assert!(is_vpn(&signal));
+        viewer.apply(signal).await.unwrap();
+    }
+    let connected = connects_within(&publisher, 10).await;
+    publisher.close().await;
+    viewer.close().await;
+    assert!(connected, "the tunnel did not connect");
+}
+
+async fn timeout<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("in time")
+}
+
+async fn connects_within(publisher: &Publisher, seconds: u64) -> bool {
+    for _ in 0..seconds * 20 {
+        if publisher.is_connected() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}

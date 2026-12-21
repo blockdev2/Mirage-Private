@@ -30,6 +30,8 @@ pub const MAX_VIEWERS: usize = 4;
 pub const MAX_REMOTE_CANDIDATES: usize = 64;
 /// A viewer that is not connected after this long is dropped.
 const VIEWER_DEADLINE: Duration = Duration::from_secs(20);
+/// How long the direct paths are tried alone before Tailscale is offered.
+const VPN_AFTER: Duration = Duration::from_secs(4);
 /// Encoded units waiting between the capture thread and the worker.
 const UNIT_QUEUE: usize = 8;
 /// Room for every viewer's offer, answer, candidates and removal at once.
@@ -438,6 +440,9 @@ async fn run(
                         }
                     } else {
                         entry.connected = false;
+                        if entry.since.elapsed() >= VPN_AFTER {
+                            entry.publisher.use_vpn().await;
+                        }
                         if entry.since.elapsed() >= VIEWER_DEADLINE {
                             failed.push(id);
                         }

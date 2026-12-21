@@ -17,6 +17,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 use rtc::peer_connection::configuration::media_engine::{
     MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS,
 };
+use rtc::peer_connection::configuration::setting_engine::{SettingEngine, SettingEngineBuilder};
 use rtc::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
 };
@@ -87,6 +88,17 @@ struct Shared {
     signals: Sender<Signal>,
     connected: Arc<AtomicBool>,
     packets: Arc<AtomicU64>,
+    vpn: Arc<Mutex<VpnHold>>,
+}
+
+/// Tailscale candidates kept back until the direct paths had their chance.
+/// ICE cannot rank them last by itself: a tunnel address is an ordinary host
+/// candidate, the best kind, so it would win over the internet.
+#[derive(Default)]
+struct VpnHold {
+    holding: bool,
+    local: Vec<Signal>,
+    remote: Vec<RTCIceCandidateInit>,
 }
 
 #[async_trait::async_trait]
@@ -104,11 +116,18 @@ impl PeerConnectionEventHandler for Shared {
             .and_then(|rest| rest.split_whitespace().next())
             .unwrap_or("?");
         tracing::info!(kind, "local ICE candidate");
-        let _ = self.signals.try_send(Signal::IceCandidate {
+        let vpn = is_vpn_candidate(&init.candidate);
+        let signal = Signal::IceCandidate {
             sdp: init.candidate,
             mid: candidate_mid(init.sdp_mid, init.sdp_mline_index),
             m_line: init.sdp_mline_index,
-        });
+        };
+        let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+        if vpn && hold.holding {
+            hold.local.push(signal);
+        } else {
+            let _ = self.signals.try_send(signal);
+        }
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
@@ -219,6 +238,16 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
     builder.build()
 }
 
+/// ICE settings of every stream peer. The library stops trying a path after
+/// about 1.6 s (8 checks, 200 ms apart), for good; behind home routers, with
+/// the signals relayed by a distant server, the path can open later than that.
+/// Checks now go on for as long as a viewer is waited for (20 s).
+pub fn ice_settings() -> SettingEngine {
+    SettingEngineBuilder::new()
+        .with_ice_connection_attempts(None, Some(100))
+        .build()
+}
+
 static ALLOW_VPN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_allow_vpn(allow: bool) {
@@ -235,21 +264,18 @@ pub fn vpn_allowed() -> bool {
 ///
 /// - IPv6 is included: the official client (libwebrtc) offers IPv6 candidates,
 ///   and between homes behind carrier-grade NAT it is often the only direct path.
-/// - VPN tunnels such as Tailscale are left out when another address exists
-///   (see [`pick_addrs`]); `MIRAGE_STREAM_VPN=1` keeps them.
+/// - VPN tunnels such as Tailscale are included; a [`Publisher`] uses them only
+///   as a fallback (see [`Publisher::use_vpn`]).
 /// - Loopback and link-local addresses reach no remote peer.
 pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
     if bind != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
         return vec![SocketAddr::new(bind, 0).to_string()];
     }
-    let ips: Vec<IpAddr> = rtc::shared::ifaces::ifaces()
+    let mut addrs: Vec<String> = rtc::shared::ifaces::ifaces()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
         .filter(|ip| usable_host_address(*ip))
-        .collect();
-    let mut addrs: Vec<String> = pick_addrs(ips, vpn_allowed())
-        .into_iter()
         .map(|ip| SocketAddr::new(ip, 0).to_string())
         .collect();
     addrs.dedup();
@@ -268,18 +294,12 @@ pub fn is_vpn_address(ip: IpAddr) -> bool {
     }
 }
 
-/// Leaves VPN addresses out unless they are all there is (or `keep_vpn`).
-///
-/// Two Mirage peers on one tailnet both offered their Tailscale address and
-/// ICE chose it (a friend's 0.2.7 log: "host (100.64/10)" at both ends), so
-/// the share went through the tunnel, often through Tailscale's rate-limited
-/// relays: the viewer lost most packets and the picture was unwatchable, while
-/// the official client (libwebrtc ranks VPNs last) went over the internet.
-pub fn pick_addrs(ips: Vec<IpAddr>, keep_vpn: bool) -> Vec<IpAddr> {
-    if keep_vpn || ips.iter().all(|ip| is_vpn_address(*ip)) {
-        return ips;
-    }
-    ips.into_iter().filter(|ip| !is_vpn_address(*ip)).collect()
+/// Whether an ICE candidate line names a VPN address.
+pub fn is_vpn_candidate(sdp: &str) -> bool {
+    sdp.split_whitespace()
+        .nth(4)
+        .and_then(|ip| ip.parse().ok())
+        .is_some_and(is_vpn_address)
 }
 
 /// Whether a local address can carry a stream to another home.
@@ -365,6 +385,7 @@ async fn connect(
     let connection = PeerConnectionBuilder::new()
         .with_configuration(configuration(bind))
         .with_media_engine(media)
+        .with_setting_engine(ice_settings())
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(shared))
         .with_runtime(runtime)
@@ -389,6 +410,7 @@ pub struct Publisher {
     payload_type: Mutex<Option<PayloadType>>,
     audio_payload_type: Mutex<Option<PayloadType>>,
     remote: Remote,
+    signal_tx: Sender<Signal>,
     signals: Receiver<Signal>,
     connected: Arc<AtomicBool>,
     /// The congestion estimate in bit/s; 0 when this peer does not estimate.
@@ -399,6 +421,7 @@ pub struct Publisher {
     keyframe_wanted: Arc<AtomicBool>,
     /// Ends the task that reads the viewer's keyframe requests.
     closed: Arc<AtomicBool>,
+    vpn: Arc<Mutex<VpnHold>>,
 }
 
 impl Publisher {
@@ -436,10 +459,15 @@ impl Publisher {
             .map_err(|_| anyhow!("cannot register Opus"))?;
         let (signal_tx, signals) = channel(SIGNAL_QUEUE);
         let connected = Arc::new(AtomicBool::new(false));
+        let vpn = Arc::new(Mutex::new(VpnHold {
+            holding: !vpn_allowed(),
+            ..VpnHold::default()
+        }));
         let shared = Shared {
-            signals: signal_tx,
+            signals: signal_tx.clone(),
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
+            vpn: Arc::clone(&vpn),
         };
         let connection = connect(bind, media, shared, estimator, true).await?;
         let ssrc = rand_ssrc();
@@ -536,12 +564,14 @@ impl Publisher {
             payload_type: Mutex::new(None),
             audio_payload_type: Mutex::new(None),
             remote: Remote::default(),
+            signal_tx,
             signals,
             connected,
             target_bps,
             reported,
             keyframe_wanted,
             closed,
+            vpn,
         })
     }
 
@@ -670,13 +700,49 @@ impl Publisher {
                 open_remote(&self.connection, &self.remote).await
             }
             Signal::IceCandidate { sdp, mid, m_line } => {
-                apply_candidate(
-                    &self.connection,
-                    &self.remote,
-                    candidate_init(sdp, mid, m_line),
-                )
-                .await
+                let vpn = is_vpn_candidate(&sdp);
+                let candidate = candidate_init(sdp, mid, m_line);
+                if vpn {
+                    let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.holding {
+                        if hold.remote.len() < PENDING_CANDIDATES {
+                            hold.remote.push(candidate);
+                        }
+                        return Ok(());
+                    }
+                }
+                apply_candidate(&self.connection, &self.remote, candidate).await
             }
+        }
+    }
+
+    /// Lets the connection use Tailscale from now on: the tunnel's candidates
+    /// of both ends, held so far, are relayed and tried. Called when no direct
+    /// path connected; calling it again does nothing.
+    ///
+    /// The tunnel is not offered from the start because ICE would choose it
+    /// (a friend's 0.2.7 log: "host (100.64/10)" at both ends) and Tailscale's
+    /// rate-limited relays made the picture unwatchable. Never using it left
+    /// friends whose routers allow no direct path with no picture at all.
+    pub async fn use_vpn(&self) {
+        let held = {
+            let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+            if !hold.holding {
+                return;
+            }
+            std::mem::take(&mut *hold)
+        };
+        tracing::info!(
+            local = held.local.len(),
+            remote = held.remote.len(),
+            "no direct path yet; trying the VPN"
+        );
+        for signal in held.local {
+            let _ = self.signal_tx.try_send(signal);
+        }
+        for candidate in held.remote {
+            // A bad candidate is harmless.
+            let _ = apply_candidate(&self.connection, &self.remote, candidate).await;
         }
     }
 
@@ -762,6 +828,7 @@ impl Viewer {
             signals: signal_tx,
             connected: Arc::new(AtomicBool::new(false)),
             packets: Arc::clone(&packets),
+            vpn: Arc::default(),
         };
         Ok(Self {
             connection: connect(bind, media, shared, None, false).await?,
@@ -854,23 +921,18 @@ mod addr_tests {
     use super::*;
 
     #[test]
-    fn vpn_addresses_are_left_out_unless_they_are_all_there_is() {
+    fn vpn_candidates_are_told_apart_by_address() {
         let ip = |t: &str| t.parse::<IpAddr>().unwrap();
-        let mixed = vec![
-            ip("100.64.15.101"),
-            ip("192.168.8.8"),
-            ip("fd7a:115c:a1e0::1"),
-            ip("2804::1"),
-        ];
-        assert_eq!(
-            pick_addrs(mixed.clone(), false),
-            vec![ip("192.168.8.8"), ip("2804::1")]
-        );
-        assert_eq!(pick_addrs(mixed.clone(), true), mixed);
-        assert_eq!(
-            pick_addrs(vec![ip("100.100.1.1")], false),
-            vec![ip("100.100.1.1")]
-        );
+        for (address, vpn) in [
+            ("100.64.15.101", true),
+            ("fd7a:115c:a1e0::1", true),
+            ("192.168.8.8", false),
+            ("2804::1", false),
+        ] {
+            let line = format!("candidate:1 1 udp 2130706431 {address} 5000 typ host");
+            assert_eq!(is_vpn_candidate(&line), vpn, "{address}");
+        }
+        assert!(!is_vpn_candidate("garbage"));
         assert!(!is_vpn_address(ip("100.128.0.1")));
         assert!(!is_vpn_address(ip("fd00::1")));
     }

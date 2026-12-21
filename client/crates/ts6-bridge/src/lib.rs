@@ -1666,7 +1666,9 @@ pub fn serve_blocking_without_ui(port: u16) -> anyhow::Result<()> {
     if std::env::var_os("RUST_LOG").is_none() {
         std::env::set_var(
             "RUST_LOG",
-            "warn,ts6_bridge::stream_media=info,ts6_bridge::share_media=info,ts6_stream=info",
+            // Checks from virtual network adapters fail by nature, several times
+            // a second while a peer connects: they would bury the useful lines.
+            "warn,ts6_bridge::stream_media=info,ts6_bridge::share_media=info,ts6_stream=info,webrtc::peer_connection::driver=off",
         );
     }
     init_logging("warn");

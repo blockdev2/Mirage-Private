@@ -4,6 +4,19 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Screen shares connect in cases where they gave up.** A failed share in a
+  0.2.8-era log showed every path abandoned about 1.6 s after it was first
+  tried: the ICE library stops after 8 checks, for good, while Mirage waited 20 s
+  for the viewer. Sharing and watching now keep trying for those 20 s. Tailscale
+  is also a fallback again: it is offered only when no direct path connected
+  within 4 s, so it no longer wins over the internet, and friends whose routers
+  allow no direct path still get a picture. The setting now means "use Tailscale
+  from the start". Failed sends from virtual network adapters no longer flood
+  mirage.log. Verified on one machine: a path that opens after 4 s connects (it
+  failed before), and two peers with only Tailscale candidates connect after the
+  fallback. Not verified: between two homes, through a TeamSpeak server, or with
+  an official-client viewer.
+
 - Server administration now checks your effective powers before showing
   permission and moderation controls. Permission edit controls appear only
   when the server's grants and target limits allow them; anything that cannot
