@@ -4,6 +4,20 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Saved servers can now show live channel presence via WebQuery or an opt-in
+  audio-free connection. Multiple saved server trees can stay expanded.
+- A local sound plays when another participant starts sharing in your channel.
+- Empty push-to-talk bindings and microphone mute now block local transmission.
+  The share picker only starts a source on the active tab.
+
+- **A prévia da sua transmissão ficou mais fluida.** O painel da transmissão atualiza a cerca de 15 vezes por segundo e a prévia no palco a cerca de 10, contra cerca de 5 antes. A captura agora estica a tela direto para o tamanho pequeno, sem copiar antes a tela inteira, o que reduz o atraso de cada quadro. A prévia é uma cópia local da tela, com menos detalhe que o vídeo enviado: serve para conferir o enquadramento, não a qualidade final.
+
+- **Clique simples expande, clique duplo conecta.** Na lista de servidores, um clique abre ou fecha o estado salvo do servidor; dois cliques rápidos iniciam a conexão. Servidores favoritos e recentes seguem a mesma regra.
+
+- **Servidores salvos continuam na lista.** Todo servidor em que você já entrou fica na barra lateral mesmo desconectado, com o último estado visto: canais, quem estava em cada canal, mute, ausência e cadeados. Ao desconectar, a árvore do servidor continua aberta com o último estado. Clique no servidor para abrir a árvore salva e clique num canal para ler o histórico local de mensagens, em modo somente leitura. O servidor conectado continua atualizando ao vivo em qualquer tela; o estado é gravado ao desconectar e ao sair. "Conectar" retoma a sessão normal e "Remover servidor" apaga o estado e as conversas daquele servidor. Apenas o chat de canal é restaurado offline; conversas privadas e do servidor não são salvas.
+
+- **Expand the stream and hide the participants.** A focus button in the stream's bottom-right controls hides the participant cards and gives their height to the stream stage; on wide windows the stage can also use the full main-area width. The chat and call controls stay where they are, even in a short window. The same button restores the cards, and the mode ends with the stream.
+
 - **Screen shares no longer go through Tailscale.** A friend's 0.2.7 log showed the share path as "host (100.64/10)" at both ends: both Mirage peers offered their Tailscale address and ICE chose the tunnel, which went through Tailscale's rate-limited relays, so the viewer lost most packets and the picture was unwatchable, while the official client (libwebrtc ranks VPNs last) used the internet. The publisher now leaves Tailscale addresses (100.64.0.0/10, fd7a:115c:a1e0::/48) out when it has any other address; `MIRAGE_STREAM_VPN=1` keeps them. Watching is unchanged. Not verified between the two friends yet.
 
 - **A viewer's keyframe request is answered, and the share log shows the network path.** A friend's log from 0.2.6 showed the viewer asking for a new picture (PLI/FIR) five times in five seconds and getting no keyframe during a lossy stretch: the publisher ignored those requests until the next scheduled keyframe (every 2 s, and a keyframe lost in the same stretch needs another). Requests now reach the share worker through an interceptor and force a keyframe at once. The share log also gains a `screen share path` line every 5 s with the candidate kinds, address families, whether an end is in 100.64.0.0/10 (Tailscale or carrier NAT) and the round trip (never an address), plus `feedback`, the packets the viewer's congestion reports covered, so a path through a relay and a viewer that sends no feedback can be told apart. Verified: on a loopback path losing 30% of the video packets the send rate fell from 4500 to the 300 kbit/s floor with feedback arriving; the 20% loss test still decodes every frame. Not verified: why the real path lost packets, and that the rate reacts the same way over the internet (the 0.2.6 log kept `target_kbps` at 4500 through the lossy stretch).

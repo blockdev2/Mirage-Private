@@ -56,7 +56,7 @@ pub(super) const DEFAULT_QUALITY: usize = 1;
 
 /// Longest window title shown, in characters; the rest is cut with an ellipsis.
 const WINDOW_TITLE_MAX: usize = 44;
-/// Previews are taken again this often while they are on screen.
+/// Picker thumbnails are taken again this often while they are on screen.
 const PREVIEW_EVERY: Duration = Duration::from_secs(2);
 /// Preview pictures are at most this big (they are drawn smaller).
 const PREVIEW_SIZE: (u32, u32) = (384, 216);
@@ -86,16 +86,28 @@ impl Default for Previews {
     }
 }
 
-/// What our own share shows: big enough for the stage, about 5 per second.
-/// It is a copy of the screen, not the encoded stream (no decoder needed).
-const SELF_VIEW_EVERY: Duration = Duration::from_millis(200);
-const SELF_VIEW_SIZE: (u32, u32) = (1280, 720);
+/// The share panel's live preview: twice its width, about 15 per second. It is
+/// a copy of the screen, not the encoded stream (no decoder needed).
+const PANEL_PREVIEW_EVERY: Duration = Duration::from_millis(66);
+const PANEL_PREVIEW_SIZE: (u32, u32) = (640, 360);
+/// The stage can be much wider, so it keeps more detail and a lower rate.
+const STAGE_PREVIEW_EVERY: Duration = Duration::from_millis(100);
+const STAGE_PREVIEW_SIZE: (u32, u32) = (960, 540);
 
 impl Previews {
     pub(super) fn live() -> Self {
         Self {
-            every: SELF_VIEW_EVERY,
-            size: SELF_VIEW_SIZE,
+            every: PANEL_PREVIEW_EVERY,
+            size: PANEL_PREVIEW_SIZE,
+            ..Self::default()
+        }
+    }
+
+    /// The stage's own-share view: sharper than the small panel preview.
+    pub(super) fn stage() -> Self {
+        Self {
+            every: STAGE_PREVIEW_EVERY,
+            size: STAGE_PREVIEW_SIZE,
             ..Self::default()
         }
     }
@@ -285,6 +297,11 @@ impl Picker {
             Tab::Screens => &self.monitors,
             Tab::Windows => &self.windows,
         }
+    }
+
+    fn start_source(&self) -> Option<Source> {
+        self.selected
+            .filter(|source| self.shown().iter().any(|choice| choice.source == *source))
     }
 }
 
@@ -985,12 +1002,12 @@ impl App {
                         .on_hover_text(t.share_audio_hint);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let go = ui
-                            .add_enabled_ui(picker.selected.is_some(), |ui| {
+                            .add_enabled_ui(picker.start_source().is_some(), |ui| {
                                 theme::button(ui, t.share_start, None, theme::Tone::Primary, 140.0)
                             })
                             .inner;
                         if go.clicked() {
-                            start = picker.selected;
+                            start = picker.start_source();
                         }
                         if theme::button(ui, t.cancel, None, theme::Tone::Secondary, 110.0)
                             .clicked()
@@ -1028,6 +1045,27 @@ enum LiveAction {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sharing_requires_a_source_in_the_current_tab() {
+        let source = super::Source::Monitor(0);
+        let mut picker = super::Picker {
+            tab: super::Tab::Screens,
+            monitors: vec![super::Choice {
+                source,
+                title: "Test monitor".into(),
+                detail: String::new(),
+            }],
+            windows: Vec::new(),
+            selected: Some(source),
+            previews: super::Previews::default(),
+        };
+        assert_eq!(picker.start_source(), Some(source));
+        picker.tab = super::Tab::Windows;
+        assert_eq!(picker.start_source(), None);
+        picker.tab = super::Tab::Screens;
+        picker.monitors.clear();
+        assert_eq!(picker.start_source(), None);
+    }
     use super::*;
     use crate::strings::PT;
 

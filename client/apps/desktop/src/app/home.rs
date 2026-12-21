@@ -12,7 +12,7 @@ use crate::bridge::SocketState;
 use crate::protocol::Command;
 use crate::store::{
     self, normalize_address, validate_address, AddressProblem, AvatarError, Favorite, HistoryEntry,
-    NICKNAME_MAX_CHARS,
+    SavedServer, NICKNAME_MAX_CHARS,
 };
 use crate::strings::Strings;
 use crate::theme::{self, icon, Tone};
@@ -94,13 +94,26 @@ fn load_photo_texture(
 /// Actions offered by a server row's menu or connect button.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowAction {
+    Monitor,
+    StopMonitor,
     Connect,
     Edit,
     ToggleFavorite,
     Remove,
+    RemoveSaved,
+}
+
+/// The small part of a saved server needed to draw its collapsed row.
+struct SavedHeader {
+    address: String,
+    name: String,
+    last_seen: u64,
+    people: usize,
+    favorite: bool,
 }
 
 struct RowSpec<'a> {
+    saved_expanded: Option<bool>,
     id: String,
     name: &'a str,
     address: &'a str,
@@ -122,6 +135,7 @@ struct RowSpec<'a> {
 
 struct RowOutcome {
     clicked: bool,
+    double_clicked: bool,
     action: Option<RowAction>,
 }
 
@@ -139,9 +153,14 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
     ui.push_id(&spec.id, |ui| {
         let mut outcome = RowOutcome {
             clicked: false,
+            double_clicked: false,
             action: None,
         };
-        let height = if spec.compact { 52.0 } else { 64.0 };
+        let height = if spec.compact && spec.saved_expanded.is_none() {
+            52.0
+        } else {
+            64.0
+        };
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, spec.name));
@@ -194,6 +213,12 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             false,
         );
         let text_x = rect.left() + pad + avatar + 12.0;
+        let title_y = rect.top()
+            + if spec.saved_expanded.is_some() {
+                7.0
+            } else {
+                height / 2.0 - 17.0
+            };
 
         // Controls on the right, measured first so the text can stop before them.
         let has_menu = !spec.menu.is_empty();
@@ -214,9 +239,23 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             edge -= ROW_BUTTON + 8.0;
             r
         });
+        if let Some(expanded) = spec.saved_expanded {
+            painter.text(
+                pos2(edge - 7.0, rect.center().y),
+                Align2::CENTER_CENTER,
+                if expanded {
+                    icon::CARET_DOWN
+                } else {
+                    icon::CARET_RIGHT
+                },
+                FontId::new(12.0, theme::icons()),
+                theme::TEXT_2,
+            );
+            edge -= 20.0;
+        }
 
         let mut text_right = edge;
-        if let Some(meta) = &spec.meta {
+        if let Some(meta) = spec.meta.as_ref().filter(|_| spec.saved_expanded.is_none()) {
             let galley = painter.layout_no_wrap(
                 meta.clone(),
                 FontId::new(12.5, theme::medium()),
@@ -246,13 +285,10 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             name_room.max(0.0),
         );
         let name_size = name.size();
-        painter.galley(pos2(text_x, rect.center().y - 17.0), name, theme::TEXT);
+        painter.galley(pos2(text_x, title_y), name, theme::TEXT);
         if spec.favorite && room > 24.0 {
             painter.text(
-                pos2(
-                    text_x + name_size.x + 6.0,
-                    rect.center().y - 17.0 + name_size.y / 2.0,
-                ),
+                pos2(text_x + name_size.x + 6.0, title_y + name_size.y / 2.0),
                 Align2::LEFT_CENTER,
                 icon::BOOKMARK_SIMPLE,
                 FontId::new(13.0, theme::icons()),
@@ -266,9 +302,31 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
             theme::TEXT_3,
             room,
         );
+        if let Some(status) = spec
+            .meta
+            .as_deref()
+            .filter(|_| spec.saved_expanded.is_some())
+        {
+            let label = theme::fit_text(
+                &painter,
+                status,
+                FontId::new(12.0, theme::medium()),
+                theme::TEXT_2,
+                room,
+            );
+            painter.galley(pos2(text_x, rect.top() + 25.0), label, theme::TEXT_2);
+        }
         theme::masked_text(
             &painter,
-            pos2(text_x, rect.center().y + 1.0),
+            pos2(
+                text_x,
+                rect.center().y
+                    + if spec.saved_expanded.is_some() {
+                        9.0
+                    } else {
+                        1.0
+                    },
+            ),
             address,
             theme::TEXT_3,
             spec.reveal,
@@ -323,7 +381,8 @@ fn list_row(ui: &mut egui::Ui, spec: &RowSpec<'_>) -> RowOutcome {
                 }
             });
         }
-        outcome.clicked = response.clicked() && outcome.action.is_none();
+        outcome.double_clicked = response.double_clicked() && outcome.action.is_none();
+        outcome.clicked = response.clicked() && !outcome.double_clicked && outcome.action.is_none();
         outcome
     })
     .inner
@@ -635,6 +694,39 @@ impl App {
         let reserved = 76.0 + 44.0;
         let remaining = (ui.available_height() - reserved).max(60.0);
         let favorites = self.store.data.favorites.clone();
+        let live = self
+            .session_address
+            .as_deref()
+            .map(store::normalize_address);
+        let saved: Vec<SavedHeader> = self
+            .store
+            .data
+            .saved_servers
+            .iter()
+            .filter(|server| live.as_deref() != Some(server.address.as_str()))
+            .map(|server| {
+                let favorite = self.store.favorite_for(&server.address);
+                SavedHeader {
+                    address: server.address.clone(),
+                    // A favorite's custom name wins over the reported one.
+                    name: favorite
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| server.name.clone()),
+                    last_seen: server.last_seen,
+                    people: server.snapshot.clients.len(),
+                    favorite: favorite.is_some(),
+                }
+            })
+            .collect();
+        let saved_keys: std::collections::HashSet<String> =
+            saved.iter().map(|server| server.address.clone()).collect();
+        let others: Vec<&Favorite> = favorites
+            .iter()
+            .filter(|f| {
+                let key = store::normalize_address(&f.address);
+                live.as_deref() != Some(key.as_str()) && !saved_keys.contains(&key)
+            })
+            .collect();
         egui::ScrollArea::vertical()
             .id_salt("sidebar_favorites")
             .max_height(remaining)
@@ -642,20 +734,13 @@ impl App {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 self.connected_server(ui);
-                let live = self
-                    .session_address
-                    .as_deref()
-                    .map(store::normalize_address);
-                let others: Vec<&Favorite> = favorites
-                    .iter()
-                    .filter(|f| {
-                        live.as_deref() != Some(store::normalize_address(&f.address).as_str())
-                    })
-                    .collect();
-                if others.is_empty() && !self.in_session() {
+                for server in &saved {
+                    self.saved_server_row(ui, server);
+                }
+                if saved.is_empty() && others.is_empty() && !self.in_session() {
                     ui.label(RichText::new(t.no_favorites).small().color(theme::TEXT_3));
                 }
-                if self.in_session() && !others.is_empty() {
+                if !saved.is_empty() && !others.is_empty() {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(6.0);
@@ -691,6 +776,7 @@ impl App {
         let t = self.t;
         let selected = self.selected_favorite.as_deref() == Some(favorite.id.as_str());
         let spec = RowSpec {
+            saved_expanded: None,
             id: format!("fav-{}", favorite.id),
             name: &favorite.name,
             address: &favorite.address,
@@ -711,13 +797,325 @@ impl App {
             menu_label: t.more_options,
         };
         let outcome = list_row(ui, &spec);
-        if outcome.clicked {
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &favorite.address, &favorite.name);
+        } else if outcome.clicked {
             self.select_server(&favorite.address);
             self.section = Section::Home;
         }
         if let Some(action) = outcome.action {
             self.row_action(action, &favorite.address, &favorite.name);
         }
+    }
+
+    /// One server kept from a previous session, expandable into its cached tree.
+    fn saved_server_row(&mut self, ui: &mut egui::Ui, server: &SavedHeader) {
+        use super::presence::Presence;
+
+        let t = self.t;
+        let selected = self.cached_open_channels.contains_key(&server.address);
+        let ago = store::now_secs().saturating_sub(server.last_seen);
+        let monitor = self
+            .presence
+            .get(&server.address)
+            .map(|monitor| (monitor.query, monitor.state()));
+        let (status, people, live) = match &monitor {
+            Some((query, Presence::Live(snapshot))) => (
+                if *query {
+                    "Ao vivo via WebQuery"
+                } else {
+                    "Ao vivo • você está online"
+                },
+                snapshot.clients.len(),
+                Some(snapshot),
+            ),
+            Some((_, Presence::Starting)) => ("Atualizando presença", server.people, None),
+            Some((_, Presence::Unavailable)) => {
+                ("Indisponível • estado salvo", server.people, None)
+            }
+            None => (t.saved_state_label, server.people, None),
+        };
+        let state = format!("{status} · {}", t.people(people));
+        let favorite_label = if server.favorite {
+            t.menu_remove_favorite
+        } else {
+            t.menu_add_favorite
+        };
+        let mut menu = vec![
+            (RowAction::Connect, t.menu_connect),
+            (RowAction::ToggleFavorite, favorite_label),
+            (RowAction::RemoveSaved, t.menu_remove_server),
+        ];
+        if matches!(monitor, None | Some((_, Presence::Unavailable))) {
+            menu.insert(1, (RowAction::Monitor, "Acompanhar servidor"));
+        }
+        if monitor.is_some() {
+            menu.insert(1, (RowAction::StopMonitor, "Parar acompanhamento"));
+        }
+        let spec = RowSpec {
+            saved_expanded: Some(selected),
+            id: format!("saved-{}", server.address),
+            name: &server.name,
+            address: &server.address,
+            meta: Some(state),
+            favorite: server.favorite,
+            selected,
+            compact: true,
+            flat: false,
+            separator: false,
+            reveal: self.address_reveal(ui.ctx()),
+            connect_enabled: self.can_connect(),
+            menu,
+            connect_label: t.menu_connect,
+            menu_label: t.more_options,
+        };
+        let outcome = list_row(ui, &spec);
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &server.address, &server.name);
+        } else if outcome.clicked {
+            self.toggle_cached_server(&server.address);
+        }
+        if let Some(action) = outcome.action {
+            self.row_action(action, &server.address, &server.name);
+        }
+        if self.cached_open_channels.contains_key(&server.address) {
+            if let Some(mut saved) = self.store.saved_server(&server.address).cloned() {
+                if let Some(snapshot) = live {
+                    saved.snapshot = snapshot.as_ref().clone();
+                    self.cached_tree(ui, &saved, status, "Presença atualizada nesta janela.");
+                } else {
+                    self.cached_tree(ui, &saved, &t.last_access(ago), t.saved_state_hint);
+                }
+            }
+        }
+    }
+
+    fn toggle_cached_server(&mut self, address: &str) {
+        let key = normalize_address(address);
+        if self.cached_open_channels.remove(&key).is_none() {
+            self.cached_open_channels.insert(key, Default::default());
+        }
+    }
+
+    fn cached_tree(&mut self, ui: &mut egui::Ui, saved: &SavedServer, caption: &str, hint: &str) {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(RichText::new(caption).small().color(theme::TEXT_2))
+                .on_hover_text(hint);
+        });
+        ui.add_space(4.0);
+        let ids: std::collections::HashSet<u64> =
+            saved.snapshot.channels.iter().map(|c| c.id).collect();
+        let roots: Vec<&crate::protocol::ChannelInfo> = saved
+            .snapshot
+            .channels
+            .iter()
+            .filter(|c| c.id != c.parent && !ids.contains(&c.parent))
+            .collect();
+        for channel in roots {
+            self.cached_channel_node(ui, saved, channel, 0);
+        }
+    }
+
+    fn cached_channel_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        saved: &SavedServer,
+        channel: &crate::protocol::ChannelInfo,
+        depth: usize,
+    ) {
+        let members: Vec<&crate::protocol::ClientInfo> = saved
+            .snapshot
+            .clients
+            .iter()
+            .filter(|c| c.channel_id == channel.id)
+            .collect();
+        let children: Vec<&crate::protocol::ChannelInfo> = saved
+            .snapshot
+            .channels
+            .iter()
+            .filter(|c| c.parent == channel.id && c.id != channel.id)
+            .collect();
+        let expandable = !members.is_empty() || !children.is_empty();
+        let open = self
+            .cached_open_channels
+            .get(&saved.address)
+            .and_then(|channels| channels.get(&channel.id))
+            .copied()
+            .unwrap_or(!members.is_empty());
+        let selected = self
+            .cached_chat
+            .as_ref()
+            .is_some_and(|chat| chat.address == saved.address && chat.channel == channel.id);
+        let indent = depth as f32 * 14.0;
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, channel.name.as_str())
+        });
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_RAISED);
+        } else if response.hovered() {
+            painter.rect_filled(rect, CornerRadius::same(6), theme::SURFACE);
+        }
+        if expandable {
+            painter.text(
+                rect.left_center() + vec2(12.0 + indent, 0.0),
+                Align2::CENTER_CENTER,
+                if open {
+                    icon::CARET_DOWN
+                } else {
+                    icon::CARET_RIGHT
+                },
+                FontId::new(11.0, theme::icons()),
+                theme::TEXT_3,
+            );
+        }
+        painter.text(
+            rect.left_center() + vec2(30.0 + indent, 0.0),
+            Align2::CENTER_CENTER,
+            icon::SPEAKER,
+            FontId::new(14.0, theme::icons()),
+            if selected { theme::TEXT } else { theme::TEXT_2 },
+        );
+        let right_room = if members.is_empty() { 14.0 } else { 34.0 };
+        let name = theme::fit_text(
+            painter,
+            &channel.name,
+            FontId::new(13.0, theme::medium()),
+            if selected { theme::TEXT } else { theme::TEXT_2 },
+            rect.width() - 48.0 - indent - right_room,
+        );
+        painter.galley(
+            pos2(
+                rect.left() + 44.0 + indent,
+                rect.center().y - name.size().y / 2.0,
+            ),
+            name,
+            if selected { theme::TEXT } else { theme::TEXT_2 },
+        );
+        if !members.is_empty() {
+            painter.text(
+                rect.right_center() - vec2(12.0, 0.0),
+                Align2::RIGHT_CENTER,
+                members.len().to_string(),
+                FontId::new(11.0, theme::medium()),
+                theme::TEXT_3,
+            );
+        }
+        if channel.has_password {
+            painter.text(
+                rect.right_center() - vec2(if members.is_empty() { 12.0 } else { 34.0 }, 0.0),
+                Align2::RIGHT_CENTER,
+                icon::LOCK_SIMPLE,
+                FontId::new(12.0, theme::icons()),
+                theme::TEXT_3,
+            );
+        }
+        if response.clicked() {
+            let on_caret = response
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x < rect.left() + 26.0 + indent);
+            if on_caret && expandable {
+                if let Some(channels) = self.cached_open_channels.get_mut(&saved.address) {
+                    channels.insert(channel.id, !open);
+                }
+            } else {
+                self.open_cached_chat(saved, channel);
+            }
+        }
+        if !open {
+            return;
+        }
+        for client in &members {
+            self.cached_member_row(ui, client, depth + 1);
+        }
+        if depth < super::MAX_TREE_DEPTH {
+            for child in children {
+                self.cached_channel_node(ui, saved, child, depth + 1);
+            }
+        }
+    }
+
+    fn cached_member_row(
+        &self,
+        ui: &mut egui::Ui,
+        client: &crate::protocol::ClientInfo,
+        depth: usize,
+    ) {
+        let indent = depth as f32 * 14.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let left = rect.left() + 40.0 + indent;
+        super::draw_avatar(
+            ui,
+            egui::pos2(left, rect.center().y),
+            18.0,
+            &client.name,
+            false,
+            None,
+        );
+        let label = if client.is_self {
+            format!("{} ({})", client.name, self.t.you.to_lowercase())
+        } else {
+            client.name.clone()
+        };
+        let ink = if client.away {
+            theme::TEXT_3
+        } else {
+            theme::TEXT_2
+        };
+        let name = theme::fit_text(
+            ui.painter(),
+            &label,
+            FontId::new(12.0, theme::medium()),
+            ink,
+            rect.width() - (left - rect.left()) - 58.0,
+        );
+        ui.painter().galley(
+            pos2(left + 14.0, rect.center().y - name.size().y / 2.0),
+            name,
+            ink,
+        );
+        let mut x = rect.right() - 12.0;
+        if client.input_muted {
+            ui.painter().text(
+                pos2(x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                icon::MICROPHONE_SLASH,
+                FontId::new(12.0, theme::icons()),
+                theme::TEXT_3,
+            );
+            x -= 18.0;
+        }
+        if client.output_muted {
+            ui.painter().text(
+                pos2(x, rect.center().y),
+                Align2::RIGHT_CENTER,
+                icon::SPEAKER_SLASH,
+                FontId::new(12.0, theme::icons()),
+                theme::TEXT_3,
+            );
+        }
+    }
+
+    fn open_cached_chat(&mut self, saved: &SavedServer, channel: &crate::protocol::ChannelInfo) {
+        let server = self.store.display_name(&saved.address, &saved.name);
+        let messages = self
+            .store
+            .transcripts_for(&saved.address)
+            .into_iter()
+            .find(|(id, _)| *id == channel.id)
+            .map(|(_, messages)| messages.to_vec())
+            .unwrap_or_default();
+        self.cached_chat = Some(super::CachedChat {
+            address: saved.address.clone(),
+            server,
+            channel: channel.id,
+            channel_name: channel.name.clone(),
+            messages,
+        });
     }
 }
 
@@ -1341,6 +1739,7 @@ impl App {
             menu.push((RowAction::Remove, t.menu_remove_history));
         }
         let spec = RowSpec {
+            saved_expanded: None,
             id: format!("{scope}-{}", normalize_address(&entry.address)),
             name: &name,
             address: &entry.address,
@@ -1357,7 +1756,9 @@ impl App {
             menu_label: t.more_options,
         };
         let outcome = list_row(ui, &spec);
-        if outcome.clicked {
+        if outcome.double_clicked {
+            self.row_action(RowAction::Connect, &entry.address, &name);
+        } else if outcome.clicked {
             self.select_server(&entry.address);
         }
         if let Some(action) = outcome.action {
@@ -1458,7 +1859,7 @@ impl App {
 
     /// The nickname for the next connection: the one-off override when set,
     /// otherwise the active profile's.
-    fn effective_nickname(&self) -> Option<String> {
+    pub(super) fn effective_nickname(&self) -> Option<String> {
         if self.use_other_nickname {
             return non_empty(&self.other_nickname);
         }
@@ -1485,6 +1886,14 @@ impl App {
             return;
         };
         let address = address.trim().to_string();
+        let key = normalize_address(&address);
+        if self
+            .presence
+            .get(&key)
+            .is_some_and(|monitor| !monitor.query)
+        {
+            self.presence.remove(&key);
+        }
         if !self.auto_connecting {
             // The user chose a server: stop trying to return to the old one.
             self.reconnect = None;
@@ -1516,6 +1925,15 @@ impl App {
 
     fn row_action(&mut self, action: RowAction, address: &str, name: &str) {
         match action {
+            RowAction::Monitor => {
+                self.presence_setup = Some(super::presence::Setup::new(
+                    address.to_owned(),
+                    name.to_owned(),
+                ));
+            }
+            RowAction::StopMonitor => {
+                self.presence.remove(&normalize_address(address));
+            }
             RowAction::Connect => {
                 self.select_server(address);
                 self.start_connect(address);
@@ -1539,6 +1957,20 @@ impl App {
             RowAction::Remove => {
                 self.store.remove_history(address);
                 self.store.save();
+            }
+            RowAction::RemoveSaved => {
+                let key = normalize_address(address);
+                self.presence.remove(&key);
+                self.store.remove_saved_server(address);
+                self.store.save();
+                self.cached_open_channels.remove(&key);
+                if self
+                    .cached_chat
+                    .as_ref()
+                    .is_some_and(|chat| chat.address == key)
+                {
+                    self.cached_chat = None;
+                }
             }
         }
     }
@@ -1695,6 +2127,7 @@ impl App {
 
 impl App {
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
+        self.presence_dialog(ctx);
         let t = self.t;
         let Some(mut dialog) = self.dialog.take() else {
             return;

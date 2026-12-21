@@ -12,6 +12,8 @@ pub enum Cue {
     Join,
     /// Someone left our channel.
     Leave,
+    /// Someone in our channel started sharing their screen.
+    ShareStarted,
 }
 
 /// Mono 48 kHz samples of the cue.
@@ -22,6 +24,7 @@ pub fn render(cue: Cue) -> Vec<f32> {
         Cue::Join => &[(880.0, 0.0, 0.16, 0.22), (1318.5, 0.085, 0.26, 0.22)],
         // E5 then B4: a lower, gentler fourth downwards.
         Cue::Leave => &[(659.3, 0.0, 0.16, 0.18), (493.9, 0.095, 0.30, 0.18)],
+        Cue::ShareStarted => &[(674.0, 0.0, 0.19, 0.16), (1011.0, 0.065, 0.22, 0.14)],
     };
     let end = notes.iter().map(|n| n.1 + n.2).fold(0.0, f32::max);
     let rate = SAMPLE_RATE as f32;

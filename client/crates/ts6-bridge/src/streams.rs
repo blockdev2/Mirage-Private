@@ -91,6 +91,12 @@ fn reason_code(reason: FailReason) -> &'static str {
 }
 
 impl StreamRegistry {
+    pub fn is_new_start(&self, event: &StreamEvent) -> bool {
+        let notice = &event.control;
+        notice.kind == ControlKind::Started
+            && self.known.get(&notice.client_id) != Some(&notice.stream_id)
+    }
+
     pub fn on_event(&mut self, event: &StreamEvent, now: Instant) -> Vec<Action> {
         let notice = &event.control;
         let (client, stream) = (notice.client_id, notice.stream_id.as_str());
@@ -365,6 +371,18 @@ impl StreamRegistry {
         }
         actions
     }
+}
+
+#[cfg(test)]
+#[test]
+fn only_new_start_notices_announce_a_share() {
+    let mut streams = StreamRegistry::default();
+    let started = StreamEvent::parse("notifystreamstarted clid=2 id=share").unwrap();
+    let info = StreamEvent::parse("notifystreaminfo clid=2 id=other").unwrap();
+    assert!(!streams.is_new_start(&info));
+    assert!(streams.is_new_start(&started));
+    streams.on_event(&started, Instant::now());
+    assert!(!streams.is_new_start(&started));
 }
 
 #[cfg(test)]

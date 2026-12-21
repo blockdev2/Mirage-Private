@@ -27,6 +27,7 @@ mod dev;
 mod home;
 mod idle;
 mod peer;
+mod presence;
 mod reconnect;
 mod settings;
 mod share;
@@ -48,6 +49,16 @@ const SIDEBAR_WIDTH: f32 = 272.0;
 const STATUS_BAR_HEIGHT: f32 = 40.0;
 /// Widest the count, view switch and participant cards may grow together.
 const CONTENT_MAX_WIDTH: f32 = 1040.0;
+
+/// The participant/stage area's width. A focused stream may use the whole main
+/// area; everything else keeps the centered reading width.
+fn content_width(available: f32, focus: bool) -> f32 {
+    if focus {
+        available
+    } else {
+        available.min(CONTENT_MAX_WIDTH)
+    }
+}
 const CARD_MIN_WIDTH: f32 = 220.0;
 const CARD_MIN_HEIGHT: f32 = 96.0;
 /// Smallest chat-history area worth drawing; below it the history is skipped.
@@ -87,6 +98,15 @@ struct ImageViewer {
     uri: String,
     zoom: f32,
     offset: egui::Vec2,
+}
+
+/// Read-only channel history opened from a saved server's cached tree.
+struct CachedChat {
+    address: String,
+    server: String,
+    channel: u64,
+    channel_name: String,
+    messages: Vec<crate::store::SavedMessage>,
 }
 
 /// Longest away message, in bytes (the bridge refuses more than 80).
@@ -286,6 +306,8 @@ pub struct App {
     share_source_title: String,
     /// Preview of our own running share, for the panel of the share button.
     share_previews: share::Previews,
+    /// Preview of our own running share on the stage (sharper and slower).
+    stream_previews: share::Previews,
     /// Index into `share::QUALITIES` for the next share (not saved).
     share_quality: usize,
     /// Send the computer's sound with the next share (not saved).
@@ -300,6 +322,13 @@ pub struct App {
     open_channels: HashMap<u64, bool>,
     /// Whether the connected server shows its channels in the sidebar.
     server_open: bool,
+    /// Independent monitors keyed by normalized saved-server address.
+    presence: HashMap<String, presence::Monitor>,
+    presence_setup: Option<presence::Setup>,
+    /// Expanded saved servers and their per-channel expansion overrides.
+    cached_open_channels: HashMap<String, HashMap<u64, bool>>,
+    /// Read-only channel history opened from a cached tree.
+    cached_chat: Option<CachedChat>,
 
     // Settings window and diagnostics.
     show_settings: bool,
@@ -416,12 +445,17 @@ impl App {
             share_restart: None,
             share_source_title: String::new(),
             share_previews: share::Previews::live(),
+            stream_previews: share::Previews::stage(),
             share_quality,
             share_audio,
             share_custom,
             connect_started: None,
             open_channels: HashMap::new(),
             server_open: true,
+            presence: HashMap::new(),
+            presence_setup: None,
+            cached_open_channels: HashMap::new(),
+            cached_chat: None,
             show_settings: false,
             show_addresses: false,
             address_focused: false,
@@ -508,6 +542,27 @@ impl App {
                     if self.reconnect.is_none() {
                         self.session_password = None;
                     }
+                    if let (Some(address), Some(snapshot)) =
+                        (self.session_address.clone(), self.snapshot.clone())
+                    {
+                        self.store.remember_server(
+                            &address,
+                            &snapshot.server.name,
+                            &snapshot,
+                            crate::store::now_secs(),
+                        );
+                        self.store.save();
+                    }
+                    // The live row disappears with the session; keep the
+                    // server's tree open with its last known channels and people.
+                    if self.server_open {
+                        if let Some(address) = self.session_address.as_deref() {
+                            self.cached_open_channels.insert(
+                                crate::store::normalize_address(address),
+                                self.open_channels.clone(),
+                            );
+                        }
+                    }
                     self.snapshot = None;
                     self.audio = None;
                     self.watching = None;
@@ -556,7 +611,18 @@ impl App {
                         .or_else(|| self.store.active_profile_id());
                     self.session_address = self.pending.as_ref().map(|p| p.address.clone());
                     self.finish_connection(&snapshot.server.name);
+                    // A live session takes over the sidebar; cached views would
+                    // otherwise sit next to the same server's live state.
                     if let Some(address) = self.session_address.clone() {
+                        let key = crate::store::normalize_address(&address);
+                        self.cached_open_channels.remove(&key);
+                        if self
+                            .cached_chat
+                            .as_ref()
+                            .is_some_and(|chat| chat.address == key)
+                        {
+                            self.cached_chat = None;
+                        }
                         for (channel, saved) in self.store.transcripts_for(&address) {
                             self.chat.restore(channel, saved);
                         }
@@ -577,6 +643,19 @@ impl App {
                             channel: id.to_string(),
                             password: None,
                         });
+                    }
+                }
+                if let Some(address) = self.session_address.clone() {
+                    self.store.remember_server(
+                        &address,
+                        &snapshot.server.name,
+                        &snapshot,
+                        crate::store::now_secs(),
+                    );
+                    // The first view is also the moment the server joins the
+                    // list; persist it now so it survives a crash as well.
+                    if self.snapshot.is_none() {
+                        self.store.save();
                     }
                 }
                 self.snapshot = Some(snapshot);
@@ -712,11 +791,16 @@ impl App {
     }
 
     /// The bridge applies both flags on each call, so always send the pair.
-    fn send_mute(&self) {
-        self.send(Command::Mute {
-            input: self.mic_muted,
-            output: self.output_muted,
-        });
+    fn send_mute(&mut self, input: bool, output: bool) {
+        if self
+            .bridge
+            .outgoing
+            .try_send(Command::Mute { input, output })
+            .is_ok()
+        {
+            self.mic_muted = input;
+            self.output_muted = output;
+        }
     }
 
     /// True for a short window after a connect request, until the bridge
@@ -834,6 +918,7 @@ impl App {
             } else {
                 String::new()
             },
+            ptt_required: audio.mode == TransmitMode::PushToTalk,
             input_device: audio.input_device.clone(),
             output_device: audio.output_device.clone(),
             voice_activation: audio.mode == TransmitMode::VoiceActivation,
@@ -891,6 +976,18 @@ impl eframe::App for App {
     /// most one second so a stuck bridge cannot hold the window open.
     fn on_exit(&mut self) {
         crate::tray::remove();
+        self.presence.clear();
+        if let (Some(address), Some(snapshot)) =
+            (self.session_address.clone(), self.snapshot.clone())
+        {
+            self.store.remember_server(
+                &address,
+                &snapshot.server.name,
+                &snapshot,
+                crate::store::now_secs(),
+            );
+        }
+        self.store.save();
         if !self.status.connected {
             return;
         }
@@ -1005,6 +1102,7 @@ impl eframe::App for App {
 
         self.ensure_profile_dialog();
         self.dialogs(&ctx);
+        self.cached_chat_window(&ctx);
         self.update_housekeeping(&ctx);
         self.settings_window(&ctx);
         self.image_viewer_window(&ctx);
@@ -1102,15 +1200,19 @@ impl App {
             text_room,
         );
         painter.galley(pos2(text_left, rect.center().y - 17.0), title, theme::TEXT);
-        // A live dot and the channel the call is in.
+        // Pair the live dot with a text status so color is not the only cue.
         painter.circle_filled(
             pos2(text_left + 4.0, rect.center().y + 10.0),
             3.5,
             theme::SUCCESS,
         );
+        let status = match channel {
+            Some(channel) => format!("{}: {channel}", t.voice_connected),
+            None => t.voice_connected.to_owned(),
+        };
         let line = theme::fit_text(
             painter,
-            channel.unwrap_or(t.voice_connected),
+            &status,
             FontId::new(12.0, theme::medium()),
             theme::TEXT_2,
             text_room - 14.0,
@@ -1740,8 +1842,10 @@ impl App {
             .filter(|c| Some(c.channel_id) == channel_id)
             .collect();
 
-        // The cards sit in one centered column.
-        let width = ui.available_width().min(CONTENT_MAX_WIDTH);
+        // The cards sit in one centered column. A focused stream may use the
+        // whole main area instead.
+        let focus = self.watching.as_ref().is_some_and(|w| w.focus);
+        let width = content_width(ui.available_width(), focus);
         let left = ui.max_rect().left() + ((ui.available_width() - width) / 2.0).max(0.0);
         let area = Rect::from_min_size(
             pos2(left, ui.cursor().top()),
@@ -2166,8 +2270,7 @@ impl App {
             };
             if theme::icon_button(ui, mic_glyph, mic_label, self.mic_muted, CONTROL_SIZE).clicked()
             {
-                self.mic_muted = !self.mic_muted;
-                self.send_mute();
+                self.send_mute(!self.mic_muted, self.output_muted);
             }
 
             let output_label = if self.output_muted {
@@ -2184,8 +2287,7 @@ impl App {
             )
             .clicked()
             {
-                self.output_muted = !self.output_muted;
-                self.send_mute();
+                self.send_mute(self.mic_muted, !self.output_muted);
             }
 
             if whispering {
@@ -2233,6 +2335,83 @@ impl App {
             0.0
         };
         CHAT_MIN_HEIGHT.max(40.0 + HISTORY_MIN_HEIGHT + 8.0 + notice + self.composer_height)
+    }
+
+    /// Read-only history of a saved channel, opened from a cached tree.
+    fn cached_chat_window(&mut self, ctx: &egui::Context) {
+        let Some(chat) = self.cached_chat.take() else {
+            return;
+        };
+        let t = self.t;
+        let mut open = true;
+        let mut connect = false;
+        let title = format!("{} · {}", chat.channel_name, chat.server);
+        egui::Window::new(title)
+            .id(egui::Id::unique("cached-chat-window"))
+            .open(&mut open)
+            .resizable(true)
+            .default_width(520.0)
+            .default_height(360.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(t.cached_chat_hint)
+                        .small()
+                        .color(theme::TEXT_3),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cached-chat-history")
+                    .show(ui, |ui| {
+                        if chat.messages.is_empty() {
+                            ui.label(RichText::new(t.cached_chat_empty).color(theme::TEXT_2));
+                            return;
+                        }
+                        for message in &chat.messages {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{:02}:{:02}",
+                                        message.hour, message.minute
+                                    ))
+                                    .small()
+                                    .color(theme::TEXT_3),
+                                );
+                                let author = if message.mine {
+                                    t.you.to_string()
+                                } else if message.author.is_empty() {
+                                    "?".to_string()
+                                } else {
+                                    message.author.clone()
+                                };
+                                let ink = if message.mine {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT
+                                };
+                                ui.label(RichText::new(author).strong().color(ink));
+                            });
+                            ui.label(RichText::new(message.text.as_str()).color(theme::TEXT_2));
+                            ui.add_space(8.0);
+                        }
+                    });
+                ui.separator();
+                let connect_clicked = ui
+                    .add_enabled_ui(self.can_connect(), |ui| {
+                        theme::button(ui, t.connect, None, Tone::Primary, 140.0).clicked()
+                    })
+                    .inner;
+                if connect_clicked {
+                    connect = true;
+                }
+            });
+        if connect {
+            self.select_server(&chat.address);
+            self.start_connect(&chat.address);
+            return;
+        }
+        if open {
+            self.cached_chat = Some(chat);
+        }
     }
 
     fn chat_section(&mut self, ui: &mut egui::Ui, channel_id: Option<u64>, channel_name: &str) {
@@ -3662,7 +3841,15 @@ fn visible_bounds(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{visible_bounds, LOGO};
+    use super::{content_width, visible_bounds, LOGO};
+
+    #[test]
+    fn focus_lets_the_stream_use_the_full_width() {
+        assert_eq!(content_width(1400.0, false), 1040.0);
+        assert_eq!(content_width(900.0, false), 900.0);
+        assert_eq!(content_width(1400.0, true), 1400.0);
+        assert_eq!(content_width(900.0, true), 900.0);
+    }
 
     #[test]
     fn logo_has_a_visible_crop() {
