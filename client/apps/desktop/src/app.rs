@@ -353,6 +353,7 @@ impl App {
         stream::install_waker(&cc.egui_ctx);
         let store = Store::open();
         ts6_bridge::set_allow_vpn(store.data.stream_allow_vpn);
+        ts6_bridge::set_block_vpn(store.data.stream_block_vpn);
         let share_quality = store
             .data
             .share_quality

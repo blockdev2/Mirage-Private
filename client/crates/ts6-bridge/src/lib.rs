@@ -15,7 +15,7 @@ mod protocol;
 mod share;
 pub mod share_media;
 pub mod stream_media;
-pub use ts6_stream::set_allow_vpn;
+pub use ts6_stream::{set_allow_vpn, set_block_vpn};
 mod streams;
 
 /// Chat attachment parsing, shared with the native frontend.
@@ -1663,8 +1663,9 @@ pub fn serve_blocking_without_ui(port: u16) -> anyhow::Result<()> {
     if std::env::var_os("RUST_LOG").is_none() {
         std::env::set_var(
             "RUST_LOG",
-            // Checks from virtual network adapters fail by nature, several times
-            // a second while a peer connects: they would bury the useful lines.
+            // The WebRTC driver logs every failed send from a virtual network
+            // adapter as an error, several times a second and with addresses:
+            // that buries the useful lines and puts addresses in the log.
             "warn,ts6_bridge::stream_media=info,ts6_bridge::share_media=info,ts6_stream=info,webrtc::peer_connection::driver=off",
         );
     }

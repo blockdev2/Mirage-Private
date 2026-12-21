@@ -285,7 +285,13 @@ async fn run(
                         let Ok(signal) = Signal::parse(&json) else { continue };
                         let is_answer = matches!(signal, Signal::Answer(_));
                         // A bad candidate is harmless; a bad answer ends the viewer.
-                        if entry.publisher.apply(signal).await.is_err() && is_answer {
+                        let applied = entry.publisher.apply(signal).await.is_ok();
+                        // The wait for a direct path starts with the answer, not
+                        // with the join request still crossing the server.
+                        if applied && is_answer && !entry.connected {
+                            entry.since = Instant::now();
+                        }
+                        if !applied && is_answer {
                             if let Some(old) = viewers.remove(&viewer) {
                                 old.publisher.close().await;
                             }

@@ -99,6 +99,8 @@ struct Shared {
 #[derive(Default)]
 struct VpnHold {
     holding: bool,
+    /// The person turned Tailscale off: what is held is never released.
+    blocked: bool,
     local: Vec<Signal>,
     remote: Vec<RTCIceCandidateInit>,
 }
@@ -260,6 +262,34 @@ pub fn vpn_allowed() -> bool {
     ALLOW_VPN.load(Ordering::Relaxed) || std::env::var_os("MIRAGE_STREAM_VPN").is_some()
 }
 
+static BLOCK_VPN: AtomicBool = AtomicBool::new(false);
+
+/// Never use Tailscale, not even when nothing else connects.
+pub fn set_block_vpn(block: bool) {
+    BLOCK_VPN.store(block, Ordering::Relaxed);
+}
+
+/// `MIRAGE_STREAM_VPN` overrides the block, as it does the setting.
+pub fn vpn_blocked() -> bool {
+    BLOCK_VPN.load(Ordering::Relaxed) && std::env::var_os("MIRAGE_STREAM_VPN").is_none()
+}
+
+/// Takes the VPN candidate lines out of a session description, so the ones
+/// written inline obey the same rules as the relayed ones. Returns the
+/// description without them and the candidates.
+pub fn split_vpn_candidates(sdp: &str) -> (String, Vec<String>) {
+    let (mut kept, mut taken) = (String::with_capacity(sdp.len()), Vec::new());
+    for line in sdp.split_inclusive('\n') {
+        match line.trim_end().strip_prefix("a=") {
+            Some(c) if c.starts_with("candidate:") && is_vpn_candidate(c) => {
+                taken.push(c.to_owned())
+            }
+            _ => kept.push_str(line),
+        }
+    }
+    (kept, taken)
+}
+
 /// The sockets a peer gathers candidates on. A peer bound to every interface
 /// gets one socket per usable address, IPv4 and IPv6 alike, instead of the
 /// library's own expansion of the wildcard, which takes every interface:
@@ -278,6 +308,7 @@ pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
         .into_iter()
         .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
         .filter(|ip| usable_host_address(*ip))
+        .filter(|ip| !(vpn_blocked() && is_vpn_address(*ip)))
         .map(|ip| SocketAddr::new(ip, 0).to_string())
         .collect();
     addrs.dedup();
@@ -326,6 +357,7 @@ struct ReportingEstimator {
 }
 
 impl ReportingEstimator {
+    /// What the picture may use: the estimate itself.
     fn publish(&self) {
         self.target_bps
             .store(self.inner.target_bitrate() as u64, Ordering::Relaxed);
@@ -339,8 +371,10 @@ impl BandwidthEstimator for ReportingEstimator {
         self.inner.on_reports(now, reports);
         self.publish();
     }
+    /// What the pacer may send: the picture's estimate plus headroom. Kept
+    /// out of the estimate itself, so a back-off starts from the real rate.
     fn target_bitrate(&self) -> f64 {
-        self.inner.target_bitrate()
+        self.inner.target_bitrate() * PACING_HEADROOM
     }
     fn handle_timeout(&mut self, now: Instant) {
         self.inner.handle_timeout(now);
@@ -457,10 +491,10 @@ impl Publisher {
         let target_bps = Arc::new(AtomicU64::new(0));
         let reported = Arc::new(AtomicU64::new(0));
         let estimator = ceiling_kbps.map(|ceiling| {
-            let ceiling = f64::from(ceiling.max(300)) * 1000.0 * PACING_HEADROOM;
+            let ceiling = f64::from(ceiling.max(300)) * 1000.0;
             target_bps.store(ceiling as u64, Ordering::Relaxed);
             ReportingEstimator {
-                inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0 * PACING_HEADROOM, ceiling),
+                inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0, ceiling),
                 target_bps: Arc::clone(&target_bps),
                 reported: Arc::clone(&reported),
             }
@@ -475,7 +509,8 @@ impl Publisher {
         let (signal_tx, signals) = channel(SIGNAL_QUEUE);
         let connected = Arc::new(AtomicBool::new(false));
         let vpn = Arc::new(Mutex::new(VpnHold {
-            holding: !vpn_allowed(),
+            holding: vpn_blocked() || !vpn_allowed(),
+            blocked: vpn_blocked(),
             ..VpnHold::default()
         }));
         let shared = Shared {
@@ -645,13 +680,12 @@ impl Publisher {
         self.keyframe_wanted.swap(false, Ordering::AcqRel)
     }
 
-    /// The picture's share of what the path looks able to carry (see
-    /// `PACING_HEADROOM`), in kbit/s; `None` for a
-    /// publisher without congestion control.
+    /// The rate the picture may use, in kbit/s; `None` for a publisher
+    /// without congestion control.
     pub fn target_kbps(&self) -> Option<u32> {
         match self.target_bps.load(Ordering::Relaxed) {
             0 => None,
-            bps => Some((bps as f64 / PACING_HEADROOM / 1000.0).round() as u32),
+            bps => Some(u32::try_from(bps / 1000).unwrap_or(u32::MAX)),
         }
     }
 
@@ -681,6 +715,19 @@ impl Publisher {
     pub async fn apply(&self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Answer(sdp) => {
+                let sdp = {
+                    let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.holding {
+                        let (sdp, inline) = split_vpn_candidates(&sdp);
+                        for candidate in inline.into_iter().take(PENDING_CANDIDATES) {
+                            let init = candidate_init(candidate, None, Some(0));
+                            hold.remote.push(init);
+                        }
+                        sdp
+                    } else {
+                        sdp
+                    }
+                };
                 let answer =
                     RTCSessionDescription::answer(sdp).map_err(|_| anyhow!("malformed answer"))?;
                 self.connection
@@ -743,7 +790,7 @@ impl Publisher {
     pub async fn use_vpn(&self) {
         let held = {
             let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
-            if !hold.holding {
+            if !hold.holding || hold.blocked {
                 return;
             }
             std::mem::take(&mut *hold)
@@ -902,6 +949,35 @@ impl Viewer {
 
     pub async fn close(&self) {
         let _ = self.connection.close().await;
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn headroom_goes_to_the_pacer_not_to_the_picture() {
+        let target_bps = Arc::new(AtomicU64::new(0));
+        let estimator = ReportingEstimator {
+            inner: Gcc::new(6_000_000.0, 300_000.0, 6_000_000.0),
+            target_bps: Arc::clone(&target_bps),
+            reported: Arc::default(),
+        };
+        estimator.publish();
+        assert_eq!(estimator.target_bitrate(), 9_000_000.0);
+        assert_eq!(target_bps.load(Ordering::Relaxed), 6_000_000);
+    }
+
+    #[test]
+    fn inline_vpn_candidates_are_taken_out_of_a_description() {
+        let lan = "a=candidate:1 1 udp 2130706431 192.168.1.2 5000 typ host\r\n";
+        let vpn = "a=candidate:2 1 udp 2130706431 100.64.0.7 5000 typ host\r\n";
+        let sdp = format!("v=0\r\n{lan}{vpn}a=end-of-candidates\r\n");
+        let (kept, taken) = split_vpn_candidates(&sdp);
+        assert_eq!(kept, format!("v=0\r\n{lan}a=end-of-candidates\r\n"));
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].starts_with("candidate:2 "));
     }
 }
 

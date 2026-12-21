@@ -203,7 +203,10 @@ fn frame_due(last: Option<Instant>, now: Instant, fps: u32) -> bool {
 fn frame_slot(last: Option<Instant>, now: Instant, fps: u32) -> Instant {
     let interval = Duration::from_secs(1) / fps;
     match last {
-        Some(at) if now.duration_since(at) < interval * 4 => at + interval,
+        // At most one interval behind, so a short pause is not made up later.
+        Some(at) if now.duration_since(at) < interval * 4 => now
+            .checked_sub(interval)
+            .map_or(now, |floor| (at + interval).max(floor)),
         _ => now,
     }
 }
@@ -388,6 +391,21 @@ mod tests {
             60
         ));
         assert!(frame_due(Some(captured_at), captured_at + interval, 60));
+    }
+
+    #[test]
+    fn a_short_pause_is_not_made_up_with_a_burst() {
+        let start = Instant::now();
+        // 144 Hz screen, 30 fps share: nothing changes for 120 ms.
+        let frame = |ms: u64| start + Duration::from_millis(ms);
+        let (mut last, mut taken) = (Some(start), 0);
+        for ms in (120..=150).step_by(7) {
+            if frame_due(last, frame(ms), 30) {
+                last = Some(frame_slot(last, frame(ms), 30));
+                taken += 1;
+            }
+        }
+        assert!(taken <= 2, "{taken} frames in 30 ms");
     }
 
     /// A 60 Hz screen delivers frames a little early or late. The rate must

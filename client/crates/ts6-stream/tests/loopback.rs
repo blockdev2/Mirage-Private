@@ -395,7 +395,12 @@ async fn an_adaptive_publisher_keeps_up_with_a_busy_share() {
     let offer = publisher.offer().await.unwrap();
     let answer = viewer.accept_offer(&offer).await.unwrap();
     publisher.apply(Signal::Answer(answer)).await.unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !publisher.is_connected() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the peers did not connect"
+        );
         for json in drain(publisher.signals()).await {
             viewer.apply(Signal::parse(&json).unwrap()).await.unwrap();
         }

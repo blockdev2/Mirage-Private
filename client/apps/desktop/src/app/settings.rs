@@ -257,16 +257,30 @@ impl App {
         self.status_group(ui);
         ui.add_space(18.0);
         ui.horizontal(|ui| {
-            let allow = &mut self.store.data.stream_allow_vpn;
-            if theme::toggle(ui, allow, "Usar o Tailscale desde o início").changed() {
-                ts6_bridge::set_allow_vpn(*allow);
+            let mut used = !self.store.data.stream_block_vpn;
+            if theme::toggle(ui, &mut used, "Usar o Tailscale nas transmissões").changed() {
+                self.store.data.stream_block_vpn = !used;
+                ts6_bridge::set_block_vpn(!used);
                 self.store.save();
             }
-            ui.label("Usar o Tailscale desde o início nas transmissões");
+            ui.label("Usar o Tailscale nas transmissões");
         });
-        ui.label(
-            "Desligado, ele só entra quando a conexão direta falha. Vale para novas conexões.",
-        );
+        let used = !self.store.data.stream_block_vpn;
+        ui.add_enabled_ui(used, |ui| {
+            ui.horizontal(|ui| {
+                let first = &mut self.store.data.stream_allow_vpn;
+                if theme::toggle(ui, first, "Usar o Tailscale desde o início").changed() {
+                    ts6_bridge::set_allow_vpn(*first);
+                    self.store.save();
+                }
+                ui.label("Ao compartilhar, usar o Tailscale desde o início");
+            });
+        });
+        ui.label(if !used {
+            "O Mirage não usa o Tailscale. Sem conexão direta, a transmissão não aparece."
+        } else {
+            "Sem a segunda opção, ao compartilhar ele só entra se a conexão direta falhar."
+        });
         ui.add_space(18.0);
         ui.label(
             RichText::new(self.t.profile_note)

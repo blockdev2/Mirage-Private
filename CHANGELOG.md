@@ -4,8 +4,13 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
-- **Tailscale is used when nothing else connects.** A viewer with no direct
-  path gets your Tailscale address after 4 s, even with the setting off.
+- **Tailscale is a fallback you can turn off.** When a viewer has no direct
+  path, your Tailscale address is offered 4 s after they answer. Settings ->
+  "Usar o Tailscale nas transmissões" off means it is never used, sharing or
+  watching.
+- A back-off on a shaky network no longer cuts the picture deeper than needed,
+  a short pause is no longer made up with a burst of frames, and Tailscale
+  addresses written inside a viewer's answer now wait like the others.
 
 - The share picker is tidier: tabs show how many screens and windows there are,
   the dialog keeps one height, window cards name only the program, quality and

@@ -321,6 +321,8 @@ pub struct Data {
     pub share_custom: CustomShare,
     /// Permit VPN routes for new screen-share connections.
     pub stream_allow_vpn: bool,
+    /// Never use Tailscale, not even as the fallback.
+    pub stream_block_vpn: bool,
     /// Closing the window quits instead of hiding it next to the clock.
     pub quit_on_close: bool,
 }

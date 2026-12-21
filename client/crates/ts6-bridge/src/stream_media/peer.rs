@@ -104,6 +104,7 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                             let parsed = parse_candidate(&json);
                             let shape = parsed.as_ref().map(|init| candidate_shape(&init.candidate));
                             let applied = match parsed {
+                                Some(init) if !allowed_candidate(&init.candidate) => false,
                                 Some(init) => current.peer.add_ice_candidate(init).await.is_ok(),
                                 None => false,
                             };
@@ -155,7 +156,7 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
 /// one; `None` when the peer refuses it (then a fresh peer is made).
 async fn renegotiate(peer: &Arc<dyn PeerConnection>, sdp: &str) -> Option<String> {
     check_offer(sdp).ok()?;
-    peer.set_remote_description(RTCSessionDescription::offer(sdp.to_owned()).ok()?)
+    peer.set_remote_description(RTCSessionDescription::offer(allowed_sdp(sdp)).ok()?)
         .await
         .ok()?;
     let answer = peer.create_answer(None).await.ok()?;
@@ -198,6 +199,21 @@ impl Drop for OwnRuntime {
             runtime.shutdown_background();
         }
     }
+}
+
+/// The publisher's description, without its Tailscale candidates when the
+/// person turned Tailscale off.
+fn allowed_sdp(sdp: &str) -> String {
+    if ts6_stream::vpn_blocked() {
+        ts6_stream::split_vpn_candidates(sdp).0
+    } else {
+        sdp.to_owned()
+    }
+}
+
+/// Whether a candidate may be used or relayed under that same choice.
+fn allowed_candidate(candidate: &str) -> bool {
+    !(ts6_stream::vpn_blocked() && ts6_stream::is_vpn_candidate(candidate))
 }
 
 /// `{"cmd":"iceCandidate","args":{"sdp","mid","mLine"}}` as relayed by TS6.
@@ -345,7 +361,7 @@ async fn start(
         .map_err(|_| FailReason::Network)?;
     let peer: Arc<dyn PeerConnection> = Arc::new(peer);
     let negotiated = async {
-        peer.set_remote_description(RTCSessionDescription::offer(sdp.to_owned())?)
+        peer.set_remote_description(RTCSessionDescription::offer(allowed_sdp(sdp))?)
             .await?;
         let answer = peer.create_answer(None).await?;
         peer.set_local_description(answer).await?;
@@ -477,7 +493,8 @@ struct Viewer {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Viewer {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
-        if let Ok(init) = event.candidate.to_json() {
+        let candidate = event.candidate.to_json().ok();
+        if let Some(init) = candidate.filter(|c| allowed_candidate(&c.candidate)) {
             // The kind only; no addresses are logged.
             let kind = init
                 .candidate
