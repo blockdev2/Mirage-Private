@@ -144,7 +144,7 @@ impl Handler {
         let nv12 = pipeline.converter.convert(frame.as_raw_texture())?;
         let units = pipeline.encoder.encode(nv12, time)?;
         // Pace by capture start, so encoding time does not extend the interval.
-        self.last = Some(now);
+        self.last = Some(frame_slot(self.last, now, config.fps));
         for unit in units {
             match self.flags.units.try_send(unit) {
                 Ok(()) => {}
@@ -195,6 +195,17 @@ impl GraphicsCaptureApiHandler for Handler {
 
 fn frame_due(last: Option<Instant>, now: Instant, fps: u32) -> bool {
     last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1) / fps)
+}
+
+/// The time the frame taken at `now` counts for: its place on a steady grid,
+/// so a frame that came a little late does not make the next one miss its turn
+/// (30 fps came out as 24 on a 60 Hz screen). After a pause the grid restarts.
+fn frame_slot(last: Option<Instant>, now: Instant, fps: u32) -> Instant {
+    let interval = Duration::from_secs(1) / fps;
+    match last {
+        Some(at) if now.duration_since(at) < interval * 4 => at + interval,
+        _ => now,
+    }
 }
 
 fn border_settings(show: bool, can_hide: bool) -> DrawBorderSettings {
@@ -377,5 +388,24 @@ mod tests {
             60
         ));
         assert!(frame_due(Some(captured_at), captured_at + interval, 60));
+    }
+
+    /// A 60 Hz screen delivers frames a little early or late. The rate must
+    /// still be the one asked for, not lose a frame to every early arrival.
+    #[test]
+    fn jittered_screen_frames_keep_the_target_rate() {
+        let start = Instant::now();
+        for (fps, wanted) in [(30u32, 295..=305), (60, 590..=601)] {
+            let (mut last, mut taken) = (None, 0);
+            for n in 0..600u64 {
+                let jitter = [0, 900, 300, 1200, 100][n as usize % 5];
+                let now = start + Duration::from_micros(n * 1_000_000 / 60 + jitter);
+                if frame_due(last, now, fps) {
+                    last = Some(frame_slot(last, now, fps));
+                    taken += 1;
+                }
+            }
+            assert!(wanted.contains(&taken), "{taken} frames in 10 s at {fps}");
+        }
     }
 }

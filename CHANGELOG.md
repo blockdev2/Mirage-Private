@@ -4,6 +4,9 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Tailscale is used when nothing else connects.** A viewer with no direct
+  path gets your Tailscale address after 4 s, even with the setting off.
+
 - The share picker is tidier: tabs show how many screens and windows there are,
   the dialog keeps one height, window cards name only the program, quality and
   sound sit in aligned rows, and the chosen source is named next to the share
@@ -11,10 +14,41 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 - Removed the option to show the yellow capture border. Mirage now always asks
   Windows to hide it; Windows versions that cannot (Windows 10) still draw it.
 
+- **Shares of busy screens no longer crawl and lag.** Since 0.2.6 the packets of
+  a share left at 1 Mbit/s whatever its quality: the WebRTC library's pacer
+  starts there and follows only changes of the bandwidth estimate, which on a
+  good path stays at its starting value. The encoder went on at the full rate,
+  so the picture fell further and further behind. The pacer now starts at the
+  share's own rate, with room for sound and retransmissions. Through a TeamSpeak
+  6 server, a busy 30 fps test window went from 5 decoded frames per second
+  (0.2.9) to 30. The rate still falls to its floor on a path losing 30% of the
+  video packets.
+
+- **Screen shares connect in cases where they gave up.** A failed share in a
+  0.2.8-era log showed every path abandoned about 1.6 s after it was first
+  tried: the ICE library stops after 8 checks, for good, while Mirage waited 20 s
+  for the viewer. Sharing and watching now keep trying for those 20 s. Tailscale
+  is also a fallback again: it is offered only when no direct path connected
+  within 4 s, so it no longer wins over the internet, and friends whose routers
+  allow no direct path still get a picture. The setting now means "use Tailscale
+  from the start". Failed sends from virtual network adapters no longer flood
+  mirage.log. Verified through a TeamSpeak 6 server (6.0.0-beta15) with test
+  identities: a viewer on another machine had no direct path, and Tailscale
+  connected 0.3 s after the 4 s wait. A path that opens after 4 s also connects
+  in a local test that failed before. Not verified: an official-client viewer
+  known to be one, and the picture as that remote viewer saw it.
+
+- **Shares reach the chosen frame rate.** A 30 fps share of a 60 Hz screen went
+  out at about 24: each frame that came slightly late pushed the next one past
+  its turn. Frames are now taken on a steady grid. Measured through a server,
+  0.2.9 sent about 24 frames per second and this version 30.
+
 - Server administration now checks your effective powers before showing
   permission and moderation controls. Permission edit controls appear only
   when the server's grants and target limits allow them; anything that cannot
   be confirmed stays read-only.
+
+## 0.2.9 and earlier
 
 - Enable Tailscale for new screen-share connections in Settings when a VPN
   route is needed. The viewer distinguishes connection failure from a

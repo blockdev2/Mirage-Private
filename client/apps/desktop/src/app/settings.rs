@@ -258,13 +258,15 @@ impl App {
         ui.add_space(18.0);
         ui.horizontal(|ui| {
             let allow = &mut self.store.data.stream_allow_vpn;
-            if theme::toggle(ui, allow, "Permitir Tailscale nas transmissões").changed() {
+            if theme::toggle(ui, allow, "Usar o Tailscale desde o início").changed() {
                 ts6_bridge::set_allow_vpn(*allow);
                 self.store.save();
             }
-            ui.label("Permitir Tailscale nas transmissões");
+            ui.label("Usar o Tailscale desde o início nas transmissões");
         });
-        ui.label("Vale para novas conexões ao compartilhar ou assistir.");
+        ui.label(
+            "Desligado, ele só entra quando a conexão direta falha. Vale para novas conexões.",
+        );
         ui.add_space(18.0);
         ui.label(
             RichText::new(self.t.profile_note)
