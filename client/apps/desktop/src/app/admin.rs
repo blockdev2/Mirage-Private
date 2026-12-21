@@ -1668,6 +1668,12 @@ impl App {
                 .admin
                 .can_group_power(kind, &panel.permissions, panel.permissions_loaded);
         let can_delete = can_rename && self.admin.own_true(kind.delete_permission());
+        let can_add_any = self.admin.own_value("i_permission_modify_power").is_some()
+            && self
+                .admin
+                .own_value("b_permission_modify_power_ignore")
+                .is_some()
+            && self.admin.own_value(kind.own_gate_permission()).is_some();
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(210.0, 380.0),
@@ -1897,37 +1903,39 @@ impl App {
                                 }
                             });
                     });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut panel.new_name)
-                            .hint_text("permissão, por exemplo b_client_ban_create")
-                            .desired_width(300.0),
-                    );
-                    ui.add(egui::DragValue::new(&mut panel.new_value));
-                    let name = panel.new_name.trim().to_lowercase();
-                    let ready = !name.is_empty() && self.admin.catalog_has(&name);
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Definir"))
-                        .clicked()
-                    {
-                        self.plan_permission_write(
-                            requests,
-                            PermissionWrite {
-                                kind,
-                                group,
-                                permission: name,
-                                value: panel.new_value,
-                                negated: false,
-                                skip: false,
-                                remove: false,
-                                needed_power,
-                                target_loaded: panel.permissions_loaded,
-                            },
+                if can_add_any {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut panel.new_name)
+                                .hint_text("permissão, por exemplo b_client_ban_create")
+                                .desired_width(300.0),
                         );
-                        panel.new_name.clear();
-                    }
-                });
+                        ui.add(egui::DragValue::new(&mut panel.new_value));
+                        let name = panel.new_name.trim().to_lowercase();
+                        let ready = !name.is_empty() && self.admin.catalog_has(&name);
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Definir"))
+                            .clicked()
+                        {
+                            self.plan_permission_write(
+                                requests,
+                                PermissionWrite {
+                                    kind,
+                                    group,
+                                    permission: name,
+                                    value: panel.new_value,
+                                    negated: false,
+                                    skip: false,
+                                    remove: false,
+                                    needed_power,
+                                    target_loaded: panel.permissions_loaded,
+                                },
+                            );
+                            panel.new_name.clear();
+                        }
+                    });
+                }
             });
         });
     }
