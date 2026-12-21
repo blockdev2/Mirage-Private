@@ -256,6 +256,16 @@ impl App {
         ui.add_space(18.0);
         self.status_group(ui);
         ui.add_space(18.0);
+        ui.horizontal(|ui| {
+            let allow = &mut self.store.data.stream_allow_vpn;
+            if theme::toggle(ui, allow, "Permitir Tailscale nas transmissões").changed() {
+                ts6_bridge::set_allow_vpn(*allow);
+                self.store.save();
+            }
+            ui.label("Permitir Tailscale nas transmissões");
+        });
+        ui.label("Vale para novas conexões ao compartilhar ou assistir.");
+        ui.add_space(18.0);
         ui.label(
             RichText::new(self.t.profile_note)
                 .size(13.0)

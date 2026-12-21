@@ -45,6 +45,7 @@ pub(super) fn failure_text(t: &Strings, reason: Option<&str>) -> &'static str {
         Some("unsupported") => t.stream_unsupported,
         Some("network") => t.stream_network,
         Some("no_decoder") => t.stream_no_decoder,
+        Some("no_picture") => "A transmissão conectou, mas a primeira imagem não chegou.",
         _ => t.stream_timeout,
     }
 }
@@ -685,10 +686,17 @@ mod tests {
     #[test]
     fn every_failure_code_has_its_own_text() {
         let t = &PT;
-        let texts: Vec<&str> = ["refused", "timeout", "unsupported", "network", "no_decoder"]
-            .into_iter()
-            .map(|code| failure_text(t, Some(code)))
-            .collect();
+        let texts: Vec<&str> = [
+            "refused",
+            "timeout",
+            "unsupported",
+            "network",
+            "no_decoder",
+            "no_picture",
+        ]
+        .into_iter()
+        .map(|code| failure_text(t, Some(code)))
+        .collect();
         let mut unique = texts.clone();
         unique.sort();
         unique.dedup();

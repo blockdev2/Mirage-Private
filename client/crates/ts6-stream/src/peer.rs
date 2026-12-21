@@ -219,6 +219,16 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
     builder.build()
 }
 
+static ALLOW_VPN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_allow_vpn(allow: bool) {
+    ALLOW_VPN.store(allow, Ordering::Relaxed);
+}
+
+pub fn vpn_allowed() -> bool {
+    ALLOW_VPN.load(Ordering::Relaxed) || std::env::var_os("MIRAGE_STREAM_VPN").is_some()
+}
+
 /// The sockets a peer gathers candidates on. A peer bound to every interface
 /// gets one socket per usable address, IPv4 and IPv6 alike, instead of the
 /// library's own expansion of the wildcard, which takes every interface:
@@ -238,8 +248,7 @@ pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
         .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
         .filter(|ip| usable_host_address(*ip))
         .collect();
-    let keep_vpn = std::env::var_os("MIRAGE_STREAM_VPN").is_some();
-    let mut addrs: Vec<String> = pick_addrs(ips, keep_vpn)
+    let mut addrs: Vec<String> = pick_addrs(ips, vpn_allowed())
         .into_iter()
         .map(|ip| SocketAddr::new(ip, 0).to_string())
         .collect();

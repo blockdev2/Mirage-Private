@@ -15,6 +15,7 @@ mod protocol;
 mod share;
 pub mod share_media;
 pub mod stream_media;
+pub use ts6_stream::set_allow_vpn;
 mod streams;
 
 /// Chat attachment parsing, shared with the native frontend.
