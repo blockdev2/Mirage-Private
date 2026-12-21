@@ -20,6 +20,10 @@ concurrency:
 jobs:
   release:
     name: Pack and publish
+    # Velopack creates the GitHub release and uploads its assets; the
+    # repository-level read token cannot perform those operations.
+    permissions:
+      contents: write
     runs-on: windows-latest
     timeout-minutes: 90
     env:
