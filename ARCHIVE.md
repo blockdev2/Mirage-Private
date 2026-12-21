@@ -1,0 +1,60 @@
+# Archive
+
+Snapshot of every branch before the cleanup of 2026-12-21. Each tip below is a parent of this commit, so its history is kept.
+Restore one with `git branch <name> <commit>`.
+
+| Ref | Commit |
+| --- | --- |
+| heads/claude/mirage-teamspeak-dev-f7d520 | `4f837390c60a59bdcbf22ef58b6fa15b99904e70` |
+| heads/claude/share-picker-redesign | `e5a4b263d00539748ad8438e6cda4aa8889cbd5d` |
+| heads/feat/effective-permissions | `959d5226bdf609c38d657e728fda67afa1dbd1cb` |
+| heads/feat/more-bandwidth | `4516c695f0da6036545a524fc090185cf2a01586` |
+| heads/feat/saved-server-presence | `707a439270f997ff237a950d2203c840be5792a2` |
+| heads/feat/server-list | `ca7a11635aa84cfa21e3a50e9535ca5a9f894ca1` |
+| heads/feat/stream-focus | `19c3c421ae4d6847b856128a9d95fd3498b2ce54` |
+| heads/fix/release-publish-write | `ec9fa3c9cd82098e18e8c1c96a711554f45b2326` |
+| heads/fix/share-capture-compatibility | `088978c5e80bb66ad3fa405a5dd6e2540dd08bab` |
+| heads/fix/share-preview-lag | `bd66eb07e99b6b406fab0ff7bcf867c52fb937bc` |
+| heads/integration/open-dependencies-2026-12-20 | `94a6028345099feae5198d08db19bdebf891535d` |
+| heads/main | `1e35e680a6aca2e33e1f7ac85bf3674938f8fecd` |
+| remotes/origin/adaptive-stream-bitrate | `d86f3ded9896eff304b223c9a2c11fd3c7c2cbe2` |
+| remotes/origin/audio-and-stream-fixes | `c11d8ce530ef272af07978315a36900f17c7d29d` |
+| remotes/origin/claude/app-icon | `5877e98a6146d9aea0e7efaeec249542f48ce7af` |
+| remotes/origin/claude/away-messages | `8ff7646fe33671bc875cc0510c4d9bad94066efd` |
+| remotes/origin/claude/channel-group-edit | `c532b15b7057d893a6604f0fa3d94fe1e9cd39cf` |
+| remotes/origin/claude/channel-groups | `9dd4ced7834c41836c55f972dbc4b3a167eca180` |
+| remotes/origin/claude/groups-and-unread | `e98924c02adffe2ea2c4d6fc15e59189e086aba2` |
+| remotes/origin/claude/home-launcher-0.2.0 | `a587f8112687eb3295b77cb5301f58d45b23cc94` |
+| remotes/origin/claude/installer-settings | `e36fdb6a08cae7af0b46c27e02c6b25a5b64372a` |
+| remotes/origin/claude/next-gap | `584e0c682119758090643fff0896ad6786fc1aec` |
+| remotes/origin/claude/permission-screens | `e252f5a69555474d7129e4728bd258777fc3d0b3` |
+| remotes/origin/claude/release-0.1.5 | `ec55d55f414114bd4f3b60173581ce53dadda29a` |
+| remotes/origin/claude/screen-capture | `ff429841b7516845751a5da05829355ce422099a` |
+| remotes/origin/claude/screen-share | `53bdf4d3dcc3cbbe0af1bb7de50fa4db01ea1a30` |
+| remotes/origin/claude/settings-polish | `d996a88d7cfc4f933d897c177bfcefa3a1e5e557` |
+| remotes/origin/claude/share-custom-updates | `6faebc951e483a46bab3ccd8e54114685123aa63` |
+| remotes/origin/claude/share-diagnostics | `82b33d20d163b0995df21b6278530748fd009dba` |
+| remotes/origin/claude/share-picker-redesign | `e5a4b263d00539748ad8438e6cda4aa8889cbd5d` |
+| remotes/origin/claude/sharp-kare-226fe9 | `b7c04feea29581ee859cb9a61db2e88c0fc31387` |
+| remotes/origin/claude/stream-viewer-polish | `6090f06de1797400c91f1374313a87e31717e2e7` |
+| remotes/origin/claude/tray-0.1.6 | `613cd74577cd646d5c3c4d70dd369948c560ee7e` |
+| remotes/origin/claude/update-feed | `a5d2a6f7075f5db4faa1a30b80115e4b8a1c9e2c` |
+| remotes/origin/claude/whisper | `1001731dafc0c920af903ea3c1416b44916e91ec` |
+| remotes/origin/dependabot/cargo/client/rtc-0.21.2 | `661330439bd2a9bbdc4be63ba4065b5ebd0ce0f8` |
+| remotes/origin/dependabot/github_actions/actions/download-artifact-8.0.2 | `72a61cfad70b3677f24cb92c9a48221136bbcc4a` |
+| remotes/origin/dependabot/github_actions/actions/upload-artifact-7.0.2 | `56ab5fa1e8f88d5cae8ec344600b378cc17a19da` |
+| remotes/origin/dependabot/npm_and_yarn/client/apps/ui/types/react-19.3.3 | `56436c3aaa2d99f452027b05d2bf01403f1c53b9` |
+| remotes/origin/dependabot/npm_and_yarn/client/apps/ui/vite-8.3.8 | `0d8f3817403d4ec055547a3c761edada3ab623a9` |
+| remotes/origin/feat/effective-permissions | `959d5226bdf609c38d657e728fda67afa1dbd1cb` |
+| remotes/origin/feat/saved-server-presence | `707a439270f997ff237a950d2203c840be5792a2` |
+| remotes/origin/fix-admin-label | `cdadd3c56f3a84226a52ec51fd84aa66fca5c1c9` |
+| remotes/origin/fix/release-publish-write | `ec9fa3c9cd82098e18e8c1c96a711554f45b2326` |
+| remotes/origin/fix/share-capture-compatibility | `088978c5e80bb66ad3fa405a5dd6e2540dd08bab` |
+| remotes/origin/fix/watch-streams-0.2.4 | `7665474c0679c4ce6f9b634abf5aefdd2f2b08e5` |
+| remotes/origin/integration/open-dependencies-2026-12-20 | `94a6028345099feae5198d08db19bdebf891535d` |
+| remotes/origin/main | `4f837390c60a59bdcbf22ef58b6fa15b99904e70` |
+| remotes/origin/share-path-fallback | `563a52a32300473baa052b691e4cc98caa89006c` |
+| remotes/origin/stream-keyframe-requests | `bd0bc66ea5ca8da5375cb0ca2f97d373f3dce722` |
+| remotes/origin/stream-no-vpn-path | `0b0b2926f00eb7101e33eabd68855dc61766ffc9` |
+| remotes/origin/stream-overlay-autohide | `4d56b453ceb0f4b17c47f225e142848f756b3ed3` |
+| remotes/origin/update-restart | `0edf216296f2f692bf54d9a2147b392e3914207a` |
