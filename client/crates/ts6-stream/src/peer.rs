@@ -8,7 +8,9 @@ use crate::feedback::{is_keyframe_request, KeyframeForwarder};
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
 use anyhow::{anyhow, bail, Context, Result};
-use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
+use rtc::interceptor::{
+    BandwidthEstimator, EstimatorStats, Gcc, PacerBuilder, PacketReport, Registry, Slot,
+};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -17,6 +19,7 @@ use rtc::peer_connection::configuration::interceptor_registry::{
 use rtc::peer_connection::configuration::media_engine::{
     MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS,
 };
+use rtc::peer_connection::configuration::setting_engine::{SettingEngine, SettingEngineBuilder};
 use rtc::peer_connection::configuration::{
     RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
 };
@@ -87,6 +90,19 @@ struct Shared {
     signals: Sender<Signal>,
     connected: Arc<AtomicBool>,
     packets: Arc<AtomicU64>,
+    vpn: Arc<Mutex<VpnHold>>,
+}
+
+/// Tailscale candidates kept back until the direct paths had their chance.
+/// ICE cannot rank them last by itself: a tunnel address is an ordinary host
+/// candidate, the best kind, so it would win over the internet.
+#[derive(Default)]
+struct VpnHold {
+    holding: bool,
+    /// The person turned Tailscale off: what is held is never released.
+    blocked: bool,
+    local: Vec<Signal>,
+    remote: Vec<RTCIceCandidateInit>,
 }
 
 #[async_trait::async_trait]
@@ -104,11 +120,18 @@ impl PeerConnectionEventHandler for Shared {
             .and_then(|rest| rest.split_whitespace().next())
             .unwrap_or("?");
         tracing::info!(kind, "local ICE candidate");
-        let _ = self.signals.try_send(Signal::IceCandidate {
+        let vpn = is_vpn_candidate(&init.candidate);
+        let signal = Signal::IceCandidate {
             sdp: init.candidate,
             mid: candidate_mid(init.sdp_mid, init.sdp_mline_index),
             m_line: init.sdp_mline_index,
-        });
+        };
+        let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+        if vpn && hold.holding {
+            hold.local.push(signal);
+        } else {
+            let _ = self.signals.try_send(signal);
+        }
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
@@ -219,6 +242,16 @@ pub fn configuration(bind: IpAddr) -> RTCConfiguration {
     builder.build()
 }
 
+/// ICE settings of every stream peer. The library stops trying a path after
+/// about 1.6 s (8 checks, 200 ms apart), for good; behind home routers, with
+/// the signals relayed by a distant server, the path can open later than that.
+/// Checks now go on for as long as a viewer is waited for (20 s).
+pub fn ice_settings() -> SettingEngine {
+    SettingEngineBuilder::new()
+        .with_ice_connection_attempts(None, Some(100))
+        .build()
+}
+
 static ALLOW_VPN: AtomicBool = AtomicBool::new(false);
 
 pub fn set_allow_vpn(allow: bool) {
@@ -229,27 +262,53 @@ pub fn vpn_allowed() -> bool {
     ALLOW_VPN.load(Ordering::Relaxed) || std::env::var_os("MIRAGE_STREAM_VPN").is_some()
 }
 
+static BLOCK_VPN: AtomicBool = AtomicBool::new(false);
+
+/// Never use Tailscale, not even when nothing else connects.
+pub fn set_block_vpn(block: bool) {
+    BLOCK_VPN.store(block, Ordering::Relaxed);
+}
+
+/// `MIRAGE_STREAM_VPN` overrides the block, as it does the setting.
+pub fn vpn_blocked() -> bool {
+    BLOCK_VPN.load(Ordering::Relaxed) && std::env::var_os("MIRAGE_STREAM_VPN").is_none()
+}
+
+/// Takes the VPN candidate lines out of a session description, so the ones
+/// written inline obey the same rules as the relayed ones. Returns the
+/// description without them and the candidates.
+pub fn split_vpn_candidates(sdp: &str) -> (String, Vec<String>) {
+    let (mut kept, mut taken) = (String::with_capacity(sdp.len()), Vec::new());
+    for line in sdp.split_inclusive('\n') {
+        match line.trim_end().strip_prefix("a=") {
+            Some(c) if c.starts_with("candidate:") && is_vpn_candidate(c) => {
+                taken.push(c.to_owned())
+            }
+            _ => kept.push_str(line),
+        }
+    }
+    (kept, taken)
+}
+
 /// The sockets a peer gathers candidates on. A peer bound to every interface
 /// gets one socket per usable address, IPv4 and IPv6 alike, instead of the
 /// library's own expansion of the wildcard, which takes every interface:
 ///
 /// - IPv6 is included: the official client (libwebrtc) offers IPv6 candidates,
 ///   and between homes behind carrier-grade NAT it is often the only direct path.
-/// - VPN tunnels such as Tailscale are left out when another address exists
-///   (see [`pick_addrs`]); `MIRAGE_STREAM_VPN=1` keeps them.
+/// - VPN tunnels such as Tailscale are included; a [`Publisher`] uses them only
+///   as a fallback (see [`Publisher::use_vpn`]).
 /// - Loopback and link-local addresses reach no remote peer.
 pub fn udp_addrs(bind: IpAddr) -> Vec<String> {
     if bind != IpAddr::V4(Ipv4Addr::UNSPECIFIED) {
         return vec![SocketAddr::new(bind, 0).to_string()];
     }
-    let ips: Vec<IpAddr> = rtc::shared::ifaces::ifaces()
+    let mut addrs: Vec<String> = rtc::shared::ifaces::ifaces()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
         .filter(|ip| usable_host_address(*ip))
-        .collect();
-    let mut addrs: Vec<String> = pick_addrs(ips, vpn_allowed())
-        .into_iter()
+        .filter(|ip| !(vpn_blocked() && is_vpn_address(*ip)))
         .map(|ip| SocketAddr::new(ip, 0).to_string())
         .collect();
     addrs.dedup();
@@ -268,18 +327,12 @@ pub fn is_vpn_address(ip: IpAddr) -> bool {
     }
 }
 
-/// Leaves VPN addresses out unless they are all there is (or `keep_vpn`).
-///
-/// Two Mirage peers on one tailnet both offered their Tailscale address and
-/// ICE chose it (a friend's 0.2.7 log: "host (100.64/10)" at both ends), so
-/// the share went through the tunnel, often through Tailscale's rate-limited
-/// relays: the viewer lost most packets and the picture was unwatchable, while
-/// the official client (libwebrtc ranks VPNs last) went over the internet.
-pub fn pick_addrs(ips: Vec<IpAddr>, keep_vpn: bool) -> Vec<IpAddr> {
-    if keep_vpn || ips.iter().all(|ip| is_vpn_address(*ip)) {
-        return ips;
-    }
-    ips.into_iter().filter(|ip| !is_vpn_address(*ip)).collect()
+/// Whether an ICE candidate line names a VPN address.
+pub fn is_vpn_candidate(sdp: &str) -> bool {
+    sdp.split_whitespace()
+        .nth(4)
+        .and_then(|ip| ip.parse().ok())
+        .is_some_and(is_vpn_address)
 }
 
 /// Whether a local address can carry a stream to another home.
@@ -304,6 +357,7 @@ struct ReportingEstimator {
 }
 
 impl ReportingEstimator {
+    /// What the picture may use: the estimate itself.
     fn publish(&self) {
         self.target_bps
             .store(self.inner.target_bitrate() as u64, Ordering::Relaxed);
@@ -317,8 +371,10 @@ impl BandwidthEstimator for ReportingEstimator {
         self.inner.on_reports(now, reports);
         self.publish();
     }
+    /// What the pacer may send: the picture's estimate plus headroom. Kept
+    /// out of the estimate itself, so a back-off starts from the real rate.
     fn target_bitrate(&self) -> f64 {
-        self.inner.target_bitrate()
+        self.inner.target_bitrate() * PACING_HEADROOM
     }
     fn handle_timeout(&mut self, now: Instant) {
         self.inner.handle_timeout(now);
@@ -334,6 +390,9 @@ impl BandwidthEstimator for ReportingEstimator {
 
 /// Bounds of the send-rate estimate, in kbit/s.
 const MIN_TARGET_KBPS: f64 = 300.0;
+/// What the path may carry, over what the picture may use: room for the sound,
+/// packet headers and retransmissions, so the pacer's queue always drains.
+const PACING_HEADROOM: f64 = 1.5;
 
 async fn connect(
     bind: IpAddr,
@@ -346,13 +405,23 @@ async fn connect(
     let base = match estimator {
         // Send-side congestion control and pacing: the viewer reports arrivals
         // (transport-cc) and the estimate follows the path, like libwebrtc.
-        Some(estimator) => configure_congestion_control(
-            Registry::new(),
-            estimator,
-            CongestionFeedback::Twcc,
-            &mut media,
-        )
-        .map_err(|_| anyhow!("cannot register congestion control"))?,
+        Some(estimator) => {
+            let rate = estimator.target_bitrate();
+            configure_congestion_control(
+                Registry::new(),
+                estimator,
+                CongestionFeedback::Twcc,
+                &mut media,
+            )
+            .map_err(|_| anyhow!("cannot register congestion control"))?
+            // The library's pacer starts at 1 Mbit/s and follows only changes
+            // of the estimate. On a good path the estimate never changes, so
+            // the pacer held a 6 Mbit/s share back and the delay kept growing.
+            .with(
+                Slot::Pacer,
+                PacerBuilder::new().with_target_bitrate(rate).build(),
+            )
+        }
         None => Registry::new(),
     };
     let mut registry = register_default_interceptors(base, &mut media)
@@ -365,6 +434,7 @@ async fn connect(
     let connection = PeerConnectionBuilder::new()
         .with_configuration(configuration(bind))
         .with_media_engine(media)
+        .with_setting_engine(ice_settings())
         .with_interceptor_registry(registry)
         .with_handler(Arc::new(shared))
         .with_runtime(runtime)
@@ -389,6 +459,7 @@ pub struct Publisher {
     payload_type: Mutex<Option<PayloadType>>,
     audio_payload_type: Mutex<Option<PayloadType>>,
     remote: Remote,
+    signal_tx: Sender<Signal>,
     signals: Receiver<Signal>,
     connected: Arc<AtomicBool>,
     /// The congestion estimate in bit/s; 0 when this peer does not estimate.
@@ -399,6 +470,7 @@ pub struct Publisher {
     keyframe_wanted: Arc<AtomicBool>,
     /// Ends the task that reads the viewer's keyframe requests.
     closed: Arc<AtomicBool>,
+    vpn: Arc<Mutex<VpnHold>>,
 }
 
 impl Publisher {
@@ -436,10 +508,16 @@ impl Publisher {
             .map_err(|_| anyhow!("cannot register Opus"))?;
         let (signal_tx, signals) = channel(SIGNAL_QUEUE);
         let connected = Arc::new(AtomicBool::new(false));
+        let vpn = Arc::new(Mutex::new(VpnHold {
+            holding: vpn_blocked() || !vpn_allowed(),
+            blocked: vpn_blocked(),
+            ..VpnHold::default()
+        }));
         let shared = Shared {
-            signals: signal_tx,
+            signals: signal_tx.clone(),
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
+            vpn: Arc::clone(&vpn),
         };
         let connection = connect(bind, media, shared, estimator, true).await?;
         let ssrc = rand_ssrc();
@@ -536,12 +614,14 @@ impl Publisher {
             payload_type: Mutex::new(None),
             audio_payload_type: Mutex::new(None),
             remote: Remote::default(),
+            signal_tx,
             signals,
             connected,
             target_bps,
             reported,
             keyframe_wanted,
             closed,
+            vpn,
         })
     }
 
@@ -600,8 +680,8 @@ impl Publisher {
         self.keyframe_wanted.swap(false, Ordering::AcqRel)
     }
 
-    /// The send rate the path looks able to carry, in kbit/s; `None` for a
-    /// publisher without congestion control.
+    /// The rate the picture may use, in kbit/s; `None` for a publisher
+    /// without congestion control.
     pub fn target_kbps(&self) -> Option<u32> {
         match self.target_bps.load(Ordering::Relaxed) {
             0 => None,
@@ -635,6 +715,19 @@ impl Publisher {
     pub async fn apply(&self, signal: Signal) -> Result<()> {
         match signal {
             Signal::Answer(sdp) => {
+                let sdp = {
+                    let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.holding {
+                        let (sdp, inline) = split_vpn_candidates(&sdp);
+                        for candidate in inline.into_iter().take(PENDING_CANDIDATES) {
+                            let init = candidate_init(candidate, None, Some(0));
+                            hold.remote.push(init);
+                        }
+                        sdp
+                    } else {
+                        sdp
+                    }
+                };
                 let answer =
                     RTCSessionDescription::answer(sdp).map_err(|_| anyhow!("malformed answer"))?;
                 self.connection
@@ -670,13 +763,49 @@ impl Publisher {
                 open_remote(&self.connection, &self.remote).await
             }
             Signal::IceCandidate { sdp, mid, m_line } => {
-                apply_candidate(
-                    &self.connection,
-                    &self.remote,
-                    candidate_init(sdp, mid, m_line),
-                )
-                .await
+                let vpn = is_vpn_candidate(&sdp);
+                let candidate = candidate_init(sdp, mid, m_line);
+                if vpn {
+                    let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+                    if hold.holding {
+                        if hold.remote.len() < PENDING_CANDIDATES {
+                            hold.remote.push(candidate);
+                        }
+                        return Ok(());
+                    }
+                }
+                apply_candidate(&self.connection, &self.remote, candidate).await
             }
+        }
+    }
+
+    /// Lets the connection use Tailscale from now on: the tunnel's candidates
+    /// of both ends, held so far, are relayed and tried. Called when no direct
+    /// path connected; calling it again does nothing.
+    ///
+    /// The tunnel is not offered from the start because ICE would choose it
+    /// (a friend's 0.2.7 log: "host (100.64/10)" at both ends) and Tailscale's
+    /// rate-limited relays made the picture unwatchable. Never using it left
+    /// friends whose routers allow no direct path with no picture at all.
+    pub async fn use_vpn(&self) {
+        let held = {
+            let mut hold = self.vpn.lock().unwrap_or_else(|e| e.into_inner());
+            if !hold.holding || hold.blocked {
+                return;
+            }
+            std::mem::take(&mut *hold)
+        };
+        tracing::info!(
+            local = held.local.len(),
+            remote = held.remote.len(),
+            "no direct path yet; trying the VPN"
+        );
+        for signal in held.local {
+            let _ = self.signal_tx.try_send(signal);
+        }
+        for candidate in held.remote {
+            // A bad candidate is harmless.
+            let _ = apply_candidate(&self.connection, &self.remote, candidate).await;
         }
     }
 
@@ -762,6 +891,7 @@ impl Viewer {
             signals: signal_tx,
             connected: Arc::new(AtomicBool::new(false)),
             packets: Arc::clone(&packets),
+            vpn: Arc::default(),
         };
         Ok(Self {
             connection: connect(bind, media, shared, None, false).await?,
@@ -823,6 +953,35 @@ impl Viewer {
 }
 
 #[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    #[test]
+    fn headroom_goes_to_the_pacer_not_to_the_picture() {
+        let target_bps = Arc::new(AtomicU64::new(0));
+        let estimator = ReportingEstimator {
+            inner: Gcc::new(6_000_000.0, 300_000.0, 6_000_000.0),
+            target_bps: Arc::clone(&target_bps),
+            reported: Arc::default(),
+        };
+        estimator.publish();
+        assert_eq!(estimator.target_bitrate(), 9_000_000.0);
+        assert_eq!(target_bps.load(Ordering::Relaxed), 6_000_000);
+    }
+
+    #[test]
+    fn inline_vpn_candidates_are_taken_out_of_a_description() {
+        let lan = "a=candidate:1 1 udp 2130706431 192.168.1.2 5000 typ host\r\n";
+        let vpn = "a=candidate:2 1 udp 2130706431 100.64.0.7 5000 typ host\r\n";
+        let sdp = format!("v=0\r\n{lan}{vpn}a=end-of-candidates\r\n");
+        let (kept, taken) = split_vpn_candidates(&sdp);
+        assert_eq!(kept, format!("v=0\r\n{lan}a=end-of-candidates\r\n"));
+        assert_eq!(taken.len(), 1);
+        assert!(taken[0].starts_with("candidate:2 "));
+    }
+}
+
+#[cfg(test)]
 mod configuration_tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -854,23 +1013,18 @@ mod addr_tests {
     use super::*;
 
     #[test]
-    fn vpn_addresses_are_left_out_unless_they_are_all_there_is() {
+    fn vpn_candidates_are_told_apart_by_address() {
         let ip = |t: &str| t.parse::<IpAddr>().unwrap();
-        let mixed = vec![
-            ip("100.64.15.101"),
-            ip("192.168.8.8"),
-            ip("fd7a:115c:a1e0::1"),
-            ip("2804::1"),
-        ];
-        assert_eq!(
-            pick_addrs(mixed.clone(), false),
-            vec![ip("192.168.8.8"), ip("2804::1")]
-        );
-        assert_eq!(pick_addrs(mixed.clone(), true), mixed);
-        assert_eq!(
-            pick_addrs(vec![ip("100.100.1.1")], false),
-            vec![ip("100.100.1.1")]
-        );
+        for (address, vpn) in [
+            ("100.64.15.101", true),
+            ("fd7a:115c:a1e0::1", true),
+            ("192.168.8.8", false),
+            ("2804::1", false),
+        ] {
+            let line = format!("candidate:1 1 udp 2130706431 {address} 5000 typ host");
+            assert_eq!(is_vpn_candidate(&line), vpn, "{address}");
+        }
+        assert!(!is_vpn_candidate("garbage"));
         assert!(!is_vpn_address(ip("100.128.0.1")));
         assert!(!is_vpn_address(ip("fd00::1")));
     }

@@ -45,6 +45,8 @@ pub(super) struct Picker {
     windows: Vec<Choice>,
     selected: Option<Source>,
     previews: Previews,
+    /// Height of everything but the grid, as drawn last frame.
+    chrome: f32,
 }
 
 /// Bridge names of the quality presets, in the order of `share_quality_levels`.
@@ -60,15 +62,28 @@ const WINDOW_TITLE_MAX: usize = 44;
 const PREVIEW_EVERY: Duration = Duration::from_secs(2);
 /// Preview pictures are at most this big (they are drawn smaller).
 const PREVIEW_SIZE: (u32, u32) = (384, 216);
-const PICKER_WIDTH: f32 = 640.0;
+const PICKER_WIDTH: f32 = 680.0;
 const LIVE_PANEL_WIDTH: f32 = 320.0;
-const COLUMNS: usize = 3;
+/// Cards per row: screens are few and worth a bigger picture.
+const SCREEN_COLUMNS: usize = 2;
+const WINDOW_COLUMNS: usize = 3;
+const CARD_GAP: f32 = 12.0;
+/// Title and detail under a card's picture.
+const CARD_TEXT_HEIGHT: f32 = 52.0;
+/// First guess of the dialog's height without its grid; measured after that.
+const PICKER_CHROME: f32 = 330.0;
+/// Room left between the dialog and the window's edges.
+const WINDOW_MARGIN: f32 = 16.0;
+/// The grid never gets shorter than this, however small the window.
+const GRID_MIN_HEIGHT: f32 = 180.0;
 
 /// Small still pictures of sources, taken on a helper thread so a slow
 /// window never stalls the interface.
 pub(super) struct Previews {
     textures: HashMap<Source, egui::TextureHandle>,
-    pending: Option<Receiver<Vec<(Source, egui::ColorImage)>>>,
+    pending: Option<Receiver<(Source, egui::ColorImage)>>,
+    /// The sources of the newest round: a different list is taken at once.
+    asked: Vec<Source>,
     taken_at: Option<Instant>,
     every: Duration,
     size: (u32, u32),
@@ -79,6 +94,7 @@ impl Default for Previews {
         Self {
             textures: HashMap::new(),
             pending: None,
+            asked: Vec::new(),
             taken_at: None,
             every: PREVIEW_EVERY,
             size: PREVIEW_SIZE,
@@ -124,29 +140,25 @@ impl Previews {
 
     /// Picks up finished pictures and starts the next round when due.
     fn refresh(&mut self, ctx: &egui::Context, sources: Vec<Source>) {
-        if let Some(pending) = &self.pending {
+        while let Some(pending) = &self.pending {
             match pending.try_recv() {
-                Ok(pictures) => {
-                    for (source, image) in pictures {
+                Ok((source, image)) => match self.textures.get_mut(&source) {
+                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                    None => {
                         let name = format!("share-preview-{source:?}");
-                        match self.textures.get_mut(&source) {
-                            Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                            None => {
-                                let texture =
-                                    ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
-                                self.textures.insert(source, texture);
-                            }
-                        }
+                        let texture = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
+                        self.textures.insert(source, texture);
                     }
-                    self.pending = None;
-                }
-                Err(TryRecvError::Empty) => {}
+                },
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.pending = None,
             }
         }
-        let due = self.taken_at.is_none_or(|at| at.elapsed() >= self.every);
+        let due =
+            self.asked != sources || self.taken_at.is_none_or(|at| at.elapsed() >= self.every);
         if self.pending.is_none() && due && !sources.is_empty() {
             self.taken_at = Some(Instant::now());
+            self.asked.clone_from(&sources);
             self.pending = take_previews(ctx.clone(), sources, self.size);
         }
         ctx.request_repaint_after(self.every.min(Duration::from_millis(250)));
@@ -162,29 +174,29 @@ fn take_previews(
     ctx: egui::Context,
     sources: Vec<Source>,
     max: (u32, u32),
-) -> Option<Receiver<Vec<(Source, egui::ColorImage)>>> {
+) -> Option<Receiver<(Source, egui::ColorImage)>> {
     use ts6_bridge::share_media::{thumbnail, CaptureSource};
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("share-previews".into())
         .spawn(move || {
-            let pictures = sources
-                .into_iter()
-                .filter_map(|source| {
-                    let capture = match source {
-                        Source::Monitor(index) => CaptureSource::Monitor(Some(index)),
-                        Source::Window(id) => CaptureSource::Window(id),
-                    };
-                    let picture = thumbnail(capture, max.0, max.1)?;
-                    let size = [picture.width as usize, picture.height as usize];
-                    Some((
-                        source,
-                        egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba),
-                    ))
-                })
-                .collect();
-            let _ = sender.send(pictures);
-            ctx.request_repaint();
+            // Each picture goes out as soon as it is taken, so one slow window
+            // does not leave every card blank.
+            for source in sources {
+                let capture = match source {
+                    Source::Monitor(index) => CaptureSource::Monitor(Some(index)),
+                    Source::Window(id) => CaptureSource::Window(id),
+                };
+                let Some(picture) = thumbnail(capture, max.0, max.1) else {
+                    continue;
+                };
+                let size = [picture.width as usize, picture.height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
+                if sender.send((source, image)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
         })
         .ok()?;
     Some(receiver)
@@ -195,7 +207,7 @@ fn take_previews(
     _ctx: egui::Context,
     _sources: Vec<Source>,
     _max: (u32, u32),
-) -> Option<Receiver<Vec<(Source, egui::ColorImage)>>> {
+) -> Option<Receiver<(Source, egui::ColorImage)>> {
     None
 }
 
@@ -209,12 +221,11 @@ pub(super) fn window_title(title: &str) -> String {
     shown
 }
 
-/// "app.exe · 1280×720".
-pub(super) fn window_detail(process: &str, width: u32, height: u32) -> String {
-    if process.is_empty() {
-        format!("{width}×{height}")
-    } else {
-        format!("{process} · {width}×{height}")
+/// The program a window belongs to: "notepad" for "notepad.exe".
+pub(super) fn window_detail(process: &str) -> String {
+    match process.rsplit_once('.') {
+        Some((name, extension)) if extension.eq_ignore_ascii_case("exe") => name.to_owned(),
+        _ => process.to_owned(),
     }
 }
 
@@ -231,6 +242,19 @@ pub(super) fn monitor_detail(t: &Strings, width: u32, height: u32, primary: bool
 /// The short name of a quality level ("Padrão" of "Padrão · 720p …").
 fn quality_name(label: &str) -> &str {
     label.split(" · ").next().unwrap_or(label)
+}
+
+/// What a level means: the part after its name.
+fn quality_detail(label: &str) -> &str {
+    label.split_once(" · ").map_or(label, |(_, rest)| rest)
+}
+
+/// The level names as shown in one row of segments.
+fn quality_names(t: &Strings) -> Vec<&'static str> {
+    t.share_quality_levels
+        .iter()
+        .map(|label| quality_name(label))
+        .collect()
 }
 
 /// The user-facing text for a failure code from the bridge.
@@ -259,7 +283,7 @@ fn list_sources(t: &Strings) -> (Vec<Choice>, Vec<Choice>) {
         .map(|w| Choice {
             source: Source::Window(w.id),
             title: window_title(&w.title),
-            detail: window_detail(&w.process, w.width, w.height),
+            detail: window_detail(&w.process),
         })
         .collect();
     (monitors, windows)
@@ -289,6 +313,7 @@ impl Picker {
             windows,
             selected: current.or(primary),
             previews: Previews::default(),
+            chrome: PICKER_CHROME,
         }
     }
 
@@ -299,9 +324,14 @@ impl Picker {
         }
     }
 
+    fn selected_choice(&self) -> Option<&Choice> {
+        self.shown()
+            .iter()
+            .find(|choice| Some(choice.source) == self.selected)
+    }
+
     fn start_source(&self) -> Option<Source> {
-        self.selected
-            .filter(|source| self.shown().iter().any(|choice| choice.source == *source))
+        self.selected_choice().map(|choice| choice.source)
     }
 }
 
@@ -414,9 +444,10 @@ fn segmented(
         if response.has_focus() {
             theme::focus_ring(painter, rect);
         }
-        let response = response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hint);
+        let mut response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !hint.is_empty() {
+            response = response.on_hover_text(hint);
+        }
         if response.clicked() && !is_selected {
             picked = Some(index);
         }
@@ -569,8 +600,10 @@ fn source_card(
     texture: Option<&egui::TextureHandle>,
 ) -> egui::Response {
     let preview_height = width * 9.0 / 16.0;
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, preview_height + 52.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, preview_height + CARD_TEXT_HEIGHT),
+        Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, &choice.title)
     });
@@ -584,7 +617,7 @@ fn source_card(
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), fill);
     let stroke = if selected {
-        Stroke::new(1.5, theme::ACCENT)
+        Stroke::new(2.0, theme::ACCENT)
     } else {
         Stroke::new(1.0, theme::BORDER)
     };
@@ -597,6 +630,17 @@ fn source_card(
     let inner = rect.shrink(6.0);
     let preview = Rect::from_min_size(inner.min, vec2(inner.width(), preview_height - 6.0));
     paint_preview(painter, preview, texture, icon::SHARE_SCREEN);
+    if selected {
+        let center = preview.right_top() + vec2(-14.0, 14.0);
+        painter.circle_filled(center, 10.0, theme::ACCENT);
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon::CHECK,
+            FontId::new(13.0, theme::icons()),
+            theme::BG,
+        );
+    }
     let text_width = inner.width() - 4.0;
     let title = theme::fit_text(
         painter,
@@ -623,6 +667,60 @@ fn source_card(
         theme::focus_ring(painter, rect);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn card_width(columns: usize) -> f32 {
+    (PICKER_WIDTH - CARD_GAP * (columns as f32 - 1.0)) / columns as f32
+}
+
+/// The cards of the open tab, scrolling inside a fixed height. A click selects;
+/// returns the source of a double click, which shares it at once.
+fn source_grid(ui: &mut egui::Ui, t: &Strings, picker: &mut Picker, height: f32) -> Option<Source> {
+    let mut start = None;
+    let columns = match picker.tab {
+        Tab::Screens => SCREEN_COLUMNS,
+        Tab::Windows => WINDOW_COLUMNS,
+    };
+    let width = card_width(columns);
+    egui::ScrollArea::vertical()
+        .id_salt(columns)
+        .min_scrolled_height(height)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = CARD_GAP;
+            let shown = picker.shown();
+            if shown.is_empty() {
+                let empty = match picker.tab {
+                    Tab::Screens => t.share_no_monitor,
+                    Tab::Windows => t.share_no_window,
+                };
+                ui.add_space(height / 2.0 - 16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new(empty).color(theme::TEXT_3))
+                });
+            }
+            let mut clicked = None;
+            for row in shown.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = CARD_GAP;
+                    for choice in row {
+                        let selected = picker.selected == Some(choice.source);
+                        let texture = picker.previews.get(choice.source);
+                        let response = source_card(ui, choice, width, selected, texture);
+                        if response.double_clicked() {
+                            start = Some(choice.source);
+                        } else if response.clicked() {
+                            clicked = Some(choice.source);
+                        }
+                    }
+                });
+            }
+            if clicked.is_some() {
+                picker.selected = clicked;
+            }
+        });
+    start
 }
 
 impl App {
@@ -694,7 +792,6 @@ impl App {
             window,
             quality: QUALITIES.get(self.share_quality).copied(),
             custom: (self.share_quality == CUSTOM_QUALITY).then_some(self.share_custom),
-            border: !self.store.data.share_hide_border,
             audio: self.share_audio,
             sound_kbps: self.share_sound_kbps(),
         });
@@ -815,22 +912,11 @@ impl App {
         ui.add_space(16.0);
         theme::section_label(ui, t.share_quality);
         ui.add_space(6.0);
-        let names: Vec<&str> = t
-            .share_quality_levels
-            .iter()
-            .map(|l| quality_name(l))
-            .collect();
-        let names: Vec<&str> = names
-            .iter()
-            .enumerate()
-            .map(|(i, n)| {
-                if i == CUSTOM_QUALITY {
-                    t.voice_bitrate_custom
-                } else {
-                    *n
-                }
-            })
-            .collect();
+        let mut names = quality_names(t);
+        // The panel is narrow: the long name of the custom level does not fit.
+        if let Some(name) = names.get_mut(CUSTOM_QUALITY) {
+            *name = t.voice_bitrate_custom;
+        }
         if let Some(index) = segmented(
             ui,
             width,
@@ -843,8 +929,11 @@ impl App {
         }
         ui.add_space(6.0);
         if let Some(label) = t.share_quality_levels.get(self.share_quality) {
-            let detail = label.split_once(" · ").map_or(*label, |(_, rest)| rest);
-            ui.label(egui::RichText::new(detail).color(theme::TEXT_3).size(12.0));
+            ui.label(
+                egui::RichText::new(quality_detail(label))
+                    .color(theme::TEXT_3)
+                    .size(12.0),
+            );
         }
         if self.share_quality == CUSTOM_QUALITY {
             ui.add_space(10.0);
@@ -880,6 +969,14 @@ impl App {
         };
         let sources: Vec<Source> = picker.shown().iter().map(|c| c.source).collect();
         picker.previews.refresh(ctx, sources);
+        // Both tabs share one height, so switching does not move the dialog.
+        let window_card = card_width(WINDOW_COLUMNS) * 9.0 / 16.0 + CARD_TEXT_HEIGHT;
+        let room = ctx.content_rect().height() - WINDOW_MARGIN;
+        let grid_height = (window_card * 2.0 + CARD_GAP)
+            .min(room - picker.chrome)
+            .max(GRID_MIN_HEIGHT);
+        // The custom rows scroll when even the shortest grid leaves too little.
+        let custom_height = (room - GRID_MIN_HEIGHT - PICKER_CHROME - 50.0).max(90.0);
         let mut close = false;
         let mut start = None;
         let modal = egui::Modal::new(egui::Id::unique("share-picker"))
@@ -905,101 +1002,60 @@ impl App {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab, label) in [
-                        (Tab::Screens, t.share_screens),
-                        (Tab::Windows, t.share_windows),
+                    for (tab, label, count) in [
+                        (Tab::Screens, t.share_screens, picker.monitors.len()),
+                        (Tab::Windows, t.share_windows, picker.windows.len()),
                     ] {
-                        if segment(ui, label, picker.tab == tab).clicked() {
+                        let label = format!("{label}  {count}");
+                        if segment(ui, &label, picker.tab == tab).clicked() {
                             picker.tab = tab;
                         }
                     }
                 });
                 ui.add_space(12.0);
+                if let Some(source) = source_grid(ui, t, picker, grid_height) {
+                    start = Some(source);
+                }
 
-                let gap = 12.0;
-                let card_width = (PICKER_WIDTH - gap * (COLUMNS as f32 - 1.0)) / COLUMNS as f32;
-                let card_height = card_width * 9.0 / 16.0 + 52.0;
-                egui::ScrollArea::vertical()
-                    .max_height(card_height * 2.0 + gap + 4.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        let shown = picker.shown();
-                        if shown.is_empty() {
-                            let empty = match picker.tab {
-                                Tab::Screens => t.share_no_monitor,
-                                Tab::Windows => t.share_no_window,
-                            };
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(egui::RichText::new(empty).color(theme::TEXT_3))
-                            });
-                            ui.add_space(24.0);
-                        }
-                        let mut clicked = None;
-                        for row in shown.chunks(COLUMNS) {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = gap;
-                                for choice in row {
-                                    let selected = picker.selected == Some(choice.source);
-                                    let texture = picker.previews.get(choice.source);
-                                    let response =
-                                        source_card(ui, choice, card_width, selected, texture);
-                                    if response.double_clicked() {
-                                        start = Some(choice.source);
-                                    } else if response.clicked() {
-                                        clicked = Some(choice.source);
-                                    }
-                                }
-                            });
-                            ui.add_space(gap);
-                        }
-                        if clicked.is_some() {
-                            picker.selected = clicked;
-                        }
-                    });
-
-                ui.add_space(4.0);
+                ui.add_space(12.0);
                 ui.separator();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(t.share_quality).color(theme::TEXT_2));
-                    ui.add_space(8.0);
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (index, label) in t.share_quality_levels.iter().enumerate() {
-                        if segment(ui, quality_name(label), self.share_quality == index)
-                            .on_hover_text(*label)
-                            .clicked()
-                        {
-                            self.share_quality = index;
-                        }
+                    row_label(ui, t.share_quality);
+                    let names = quality_names(t);
+                    let width = ui.available_width();
+                    if let Some(index) = segmented(ui, width, &names, self.share_quality, "") {
+                        self.share_quality = index;
                     }
                 });
-                if let Some(label) = t.share_quality_levels.get(self.share_quality) {
-                    ui.label(egui::RichText::new(*label).color(theme::TEXT_3).size(12.0));
-                }
                 if self.share_quality == CUSTOM_QUALITY {
-                    ui.add_space(10.0);
-                    custom_rows(ui, t, &mut self.share_custom);
+                    ui.add_space(8.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("share-custom")
+                        .max_height(custom_height)
+                        .show(ui, |ui| custom_rows(ui, t, &mut self.share_custom));
+                } else if let Some(label) = t.share_quality_levels.get(self.share_quality) {
+                    ui.horizontal(|ui| {
+                        row_label(ui, "");
+                        ui.label(
+                            egui::RichText::new(quality_detail(label))
+                                .color(theme::TEXT_3)
+                                .size(12.0),
+                        );
+                    });
                 }
-                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    let mut border = !self.store.data.share_hide_border;
-                    if theme::toggle(ui, &mut border, t.share_border)
-                        .on_hover_text(t.share_border_hint)
-                        .changed()
-                    {
-                        self.store.data.share_hide_border = !border;
-                        self.store.save();
-                    }
-                    ui.label(egui::RichText::new(t.share_border).color(theme::TEXT_2))
-                        .on_hover_text(t.share_border_hint);
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                    row_label(ui, t.share_sound);
                     theme::toggle(ui, &mut self.share_audio, t.share_audio)
                         .on_hover_text(t.share_audio_hint);
                     ui.label(egui::RichText::new(t.share_audio).color(theme::TEXT_2))
                         .on_hover_text(t.share_audio_hint);
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let go = ui
                             .add_enabled_ui(picker.start_source().is_some(), |ui| {
@@ -1014,9 +1070,26 @@ impl App {
                         {
                             close = true;
                         }
+                        // What the button will share, in whatever room is left.
+                        let text = match picker.selected_choice() {
+                            Some(choice) => format!("{} {}", t.share_selected, choice.title),
+                            None if picker.tab == Tab::Screens => t.share_pick_screen.to_owned(),
+                            None => t.share_pick_window.to_owned(),
+                        };
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(text).color(theme::TEXT_2))
+                                    .truncate(),
+                            );
+                        });
                     });
                 });
             });
+        let chrome = modal.response.rect.height() - grid_height;
+        if (chrome - picker.chrome).abs() > 0.5 {
+            picker.chrome = chrome;
+            ctx.request_repaint();
+        }
         if modal.should_close() {
             close = true;
         }
@@ -1058,6 +1131,7 @@ mod tests {
             windows: Vec::new(),
             selected: Some(source),
             previews: super::Previews::default(),
+            chrome: 0.0,
         };
         assert_eq!(picker.start_source(), Some(source));
         picker.tab = super::Tab::Windows;
@@ -1098,16 +1172,34 @@ mod tests {
     #[test]
     fn window_titles_are_cut_and_details_keep_the_app_and_size() {
         assert_eq!(window_title(" Notas "), "Notas");
-        assert_eq!(
-            window_detail("notepad.exe", 800, 600),
-            "notepad.exe · 800×600"
-        );
-        assert_eq!(window_detail("", 640, 480), "640×480");
+        assert_eq!(window_detail("notepad.exe"), "notepad");
+        assert_eq!(window_detail("Explorer.EXE"), "Explorer");
+        assert_eq!(window_detail("HTTP Toolkit.exe"), "HTTP Toolkit");
+        assert_eq!(window_detail(""), "");
         let long = "á".repeat(60);
         let title = window_title(&long);
         assert!(title.starts_with(&"á".repeat(44)));
         assert!(title.ends_with('…'));
         assert!(!title.contains(&"á".repeat(45)));
+    }
+
+    #[test]
+    fn each_preview_shows_as_soon_as_it_is_taken() {
+        let ctx = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut previews = Previews {
+            pending: Some(receiver),
+            ..Previews::default()
+        };
+        let image = egui::ColorImage::filled([2, 2], Color32::WHITE);
+        sender.send((Source::Window(1), image)).unwrap();
+        // The helper thread is still working on the next one.
+        previews.refresh(&ctx, Vec::new());
+        assert!(previews.get(Source::Window(1)).is_some());
+        assert!(previews.pending.is_some());
+        drop(sender);
+        previews.refresh(&ctx, Vec::new());
+        assert!(previews.pending.is_none());
     }
 
     #[test]

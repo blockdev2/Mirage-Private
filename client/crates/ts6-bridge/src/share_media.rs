@@ -30,6 +30,8 @@ pub const MAX_VIEWERS: usize = 4;
 pub const MAX_REMOTE_CANDIDATES: usize = 64;
 /// A viewer that is not connected after this long is dropped.
 const VIEWER_DEADLINE: Duration = Duration::from_secs(20);
+/// How long the direct paths are tried alone before Tailscale is offered.
+const VPN_AFTER: Duration = Duration::from_secs(4);
 /// Encoded units waiting between the capture thread and the worker.
 const UNIT_QUEUE: usize = 8;
 /// Room for every viewer's offer, answer, candidates and removal at once.
@@ -128,10 +130,6 @@ pub struct Source {
     pub bitrate_cap: Arc<AtomicU32>,
     pub guard: Option<Box<dyn Send>>,
 }
-
-/// Whether the next capture shows Windows' yellow border; set from the share
-/// command just before the capture starts (one share at a time).
-pub static SHOW_BORDER: AtomicBool = AtomicBool::new(true);
 
 /// Bitrate of the shared computer sound in kbit/s; 0 sends no sound. Set by
 /// the session loop when a share starts or changes, read by the worker.
@@ -287,7 +285,13 @@ async fn run(
                         let Ok(signal) = Signal::parse(&json) else { continue };
                         let is_answer = matches!(signal, Signal::Answer(_));
                         // A bad candidate is harmless; a bad answer ends the viewer.
-                        if entry.publisher.apply(signal).await.is_err() && is_answer {
+                        let applied = entry.publisher.apply(signal).await.is_ok();
+                        // The wait for a direct path starts with the answer, not
+                        // with the join request still crossing the server.
+                        if applied && is_answer && !entry.connected {
+                            entry.since = Instant::now();
+                        }
+                        if !applied && is_answer {
                             if let Some(old) = viewers.remove(&viewer) {
                                 old.publisher.close().await;
                             }
@@ -438,6 +442,9 @@ async fn run(
                         }
                     } else {
                         entry.connected = false;
+                        if entry.since.elapsed() >= VPN_AFTER {
+                            entry.publisher.use_vpn().await;
+                        }
                         if entry.since.elapsed() >= VIEWER_DEADLINE {
                             failed.push(id);
                         }
@@ -557,7 +564,8 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
         .name("screen-capture".into())
         .spawn(move || {
             let config = quality.apply(CaptureConfig {
-                border: SHOW_BORDER.load(Ordering::Relaxed),
+                // No border around what is shared, where Windows can hide it.
+                border: false,
                 source: chosen,
                 ..CaptureConfig::default()
             });

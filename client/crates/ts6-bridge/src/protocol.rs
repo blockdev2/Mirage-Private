@@ -280,9 +280,6 @@ pub enum Command {
         quality: Option<String>,
         #[serde(default)]
         custom: Option<CustomQuality>,
-        /// Show Windows' yellow capture border (the default).
-        #[serde(default)]
-        border: Option<bool>,
         /// Send the computer's sound (all but Mirage) on the stream's own
         /// audio track. It never goes into the voice.
         #[serde(default)]
