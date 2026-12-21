@@ -107,6 +107,7 @@ mod tests {
 
     fn channel(id: u64, has_password: bool) -> ChannelInfo {
         ChannelInfo {
+            permission_hints: None,
             id,
             parent: 0,
             name: format!("c{id}"),

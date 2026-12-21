@@ -1929,6 +1929,7 @@ mod cue_tests {
             clients: clients
                 .iter()
                 .map(|&(id, channel_id, is_self)| ClientInfo {
+                    permission_hints: None,
                     id,
                     channel_id,
                     name: String::new(),

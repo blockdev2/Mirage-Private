@@ -4,6 +4,11 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Server administration now checks your effective powers before showing
+  permission and moderation controls. Permission edit controls appear only
+  when the server's grants and target limits allow them; anything that cannot
+  be confirmed stays read-only.
+
 - Saved servers can now show live channel presence via WebQuery or an opt-in
   audio-free connection. Multiple saved server trees can stay expanded.
 - A local sound plays when another participant starts sharing in your channel.

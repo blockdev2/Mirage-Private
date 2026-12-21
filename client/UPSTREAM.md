@@ -29,6 +29,10 @@ environment variable `ALLOW_PRIVATE_TARGETS=1`, which our local testbed needs (s
 
 ## Rules for this copy
 
+`patches/permission-overview-reply.patch` extends the existing raw reply
+forwarding to include `notifypermoverview`, so the desktop can display the
+server-provided permission assignments.
+
 1. **Never edit `vendor/tsclientlib/` in place for a one-off fix.** Put the change in our own
    crate if possible. If the library itself must change, record it in `patches/` as a patch file
    plus a note in this document.

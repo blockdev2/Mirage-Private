@@ -1,0 +1,11 @@
+diff --git a/tsclientlib/src/lib.rs b/tsclientlib/src/lib.rs
+--- a/tsclientlib/src/lib.rs
++++ b/tsclientlib/src/lib.rs
+@@ -163,6 +163,7 @@ const RAW_REPLIES: &[&str] = &[
+ 	"notifychannelpermlist",
+ 	"notifyclientpermlist",
+ 	"notifypermissionlist",
++	"notifypermoverview",
+ 	"notifyservergroupclientlist",
+ 	"notifyservergrouplist",
+ 	"notifyservergrouppermlist",

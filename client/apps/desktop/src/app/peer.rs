@@ -800,7 +800,9 @@ fn moderation_items(ui: &mut egui::Ui, client: &ClientInfo) -> Option<super::adm
     let name = client.name.clone();
     let id = client.id;
     let mut chosen = None;
-    if menu_item(ui, icon::ARROW_RIGHT, "Cutucar").clicked() {
+    // Flags from the server's ClientPermissionHint for this participant.
+    let hints = client.permission_hints.unwrap_or(0);
+    if hints & 32 != 0 && menu_item(ui, icon::ARROW_RIGHT, "Cutucar").clicked() {
         chosen = Some(AdminDialog::Poke {
             client: id,
             name: name.clone(),
@@ -808,7 +810,7 @@ fn moderation_items(ui: &mut egui::Ui, client: &ClientInfo) -> Option<super::adm
         });
         ui.close();
     }
-    if menu_item(ui, icon::X, "Expulsar do canal").clicked() {
+    if hints & 2 != 0 && menu_item(ui, icon::X, "Expulsar do canal").clicked() {
         chosen = Some(AdminDialog::Kick {
             client: id,
             name: name.clone(),
@@ -817,7 +819,7 @@ fn moderation_items(ui: &mut egui::Ui, client: &ClientInfo) -> Option<super::adm
         });
         ui.close();
     }
-    if menu_item(ui, icon::X, "Expulsar do servidor").clicked() {
+    if hints & 1 != 0 && menu_item(ui, icon::X, "Expulsar do servidor").clicked() {
         chosen = Some(AdminDialog::Kick {
             client: id,
             name: name.clone(),
@@ -826,7 +828,7 @@ fn moderation_items(ui: &mut egui::Ui, client: &ClientInfo) -> Option<super::adm
         });
         ui.close();
     }
-    if menu_item(ui, icon::TRASH, "Banir").clicked() {
+    if hints & 4 != 0 && menu_item(ui, icon::TRASH, "Banir").clicked() {
         chosen = Some(AdminDialog::Ban {
             client: id,
             name,

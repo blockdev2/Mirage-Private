@@ -24,6 +24,8 @@ pub struct DeviceLists {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelInfo {
+    #[serde(default, skip_serializing)]
+    pub permission_hints: Option<u64>,
     pub id: u64,
     pub parent: u64,
     pub name: String,
@@ -37,6 +39,8 @@ pub struct ChannelInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClientInfo {
+    #[serde(default, skip_serializing)]
+    pub permission_hints: Option<u64>,
     pub id: u16,
     pub channel_id: u64,
     pub name: String,

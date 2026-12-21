@@ -28,6 +28,7 @@ pub struct ServerInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ChannelInfo {
+    pub permission_hints: Option<u64>,
     pub id: u64,
     pub parent: u64,
     pub name: String,
@@ -40,6 +41,7 @@ pub struct ChannelInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientInfo {
+    pub permission_hints: Option<u64>,
     pub id: u16,
     pub channel_id: u64,
     pub name: String,
@@ -120,6 +122,7 @@ impl Snapshot {
             .clients
             .values()
             .map(|c| ClientInfo {
+                permission_hints: c.permission_hints.as_ref().map(|flags| flags.bits()),
                 id: c.id.0,
                 channel_id: c.channel.0,
                 name: c.name.clone(),
@@ -149,6 +152,7 @@ impl Snapshot {
             .channels
             .values()
             .map(|ch| ChannelInfo {
+                permission_hints: ch.permission_hints.as_ref().map(|flags| flags.bits()),
                 id: ch.id.0,
                 parent: ch.parent.0,
                 name: ch.name.clone(),
@@ -200,6 +204,7 @@ mod tests {
 
     fn channel(id: u64, name: &str) -> ChannelInfo {
         ChannelInfo {
+            permission_hints: None,
             id,
             parent: 0,
             name: name.to_string(),
@@ -246,6 +251,7 @@ mod tests {
     #[test]
     fn clients_carry_the_streaming_flag_on_the_wire() {
         let client = ClientInfo {
+            permission_hints: None,
             id: 302,
             channel_id: 1,
             name: "novalloy".into(),
