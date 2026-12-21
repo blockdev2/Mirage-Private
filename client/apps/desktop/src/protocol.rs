@@ -357,8 +357,6 @@ pub enum Command {
         quality: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         custom: Option<crate::store::CustomShare>,
-        /// Show Windows' yellow border around what is shared.
-        border: bool,
         /// Send the computer's sound on the stream's own audio track.
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         audio: bool,
@@ -456,12 +454,11 @@ mod tests {
                 window: None,
                 quality: None,
                 custom: None,
-                border: true,
                 audio: false,
                 sound_kbps: None
             })
             .unwrap(),
-            serde_json::json!({"op": "share_start", "monitor": 1, "border": true})
+            serde_json::json!({"op": "share_start", "monitor": 1})
         );
         assert_eq!(
             serde_json::to_value(Command::ShareStart {
@@ -469,12 +466,11 @@ mod tests {
                 window: Some(65678),
                 quality: Some("high"),
                 custom: None,
-                border: true,
                 audio: true,
                 sound_kbps: Some(192)
             })
             .unwrap(),
-            serde_json::json!({"op": "share_start", "monitor": null, "window": 65678, "quality": "high", "border": true, "audio": true, "sound_kbps": 192})
+            serde_json::json!({"op": "share_start", "monitor": null, "window": 65678, "quality": "high", "audio": true, "sound_kbps": 192})
         );
         assert_eq!(
             serde_json::to_value(Command::ShareStop).unwrap(),

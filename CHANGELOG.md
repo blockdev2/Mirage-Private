@@ -4,6 +4,13 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- The share picker is tidier: tabs show how many screens and windows there are,
+  the dialog keeps one height, window cards name only the program, quality and
+  sound sit in aligned rows, and the chosen source is named next to the share
+  button. Previews appear one by one instead of all at the end.
+- Removed the option to show the yellow capture border. Mirage now always asks
+  Windows to hide it; Windows versions that cannot (Windows 10) still draw it.
+
 - Server administration now checks your effective powers before showing
   permission and moderation controls. Permission edit controls appear only
   when the server's grants and target limits allow them; anything that cannot

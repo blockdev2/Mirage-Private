@@ -129,10 +129,6 @@ pub struct Source {
     pub guard: Option<Box<dyn Send>>,
 }
 
-/// Whether the next capture shows Windows' yellow border; set from the share
-/// command just before the capture starts (one share at a time).
-pub static SHOW_BORDER: AtomicBool = AtomicBool::new(true);
-
 /// Bitrate of the shared computer sound in kbit/s; 0 sends no sound. Set by
 /// the session loop when a share starts or changes, read by the worker.
 pub static SOUND_KBPS: AtomicU32 = AtomicU32::new(0);
@@ -557,7 +553,8 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
         .name("screen-capture".into())
         .spawn(move || {
             let config = quality.apply(CaptureConfig {
-                border: SHOW_BORDER.load(Ordering::Relaxed),
+                // No border around what is shared, where Windows can hide it.
+                border: false,
                 source: chosen,
                 ..CaptureConfig::default()
             });

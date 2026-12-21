@@ -755,12 +755,9 @@ async fn session_task(
                 window,
                 quality,
                 custom,
-                border,
                 audio,
                 sound_kbps,
             }) => {
-                share_media::SHOW_BORDER
-                    .store(border.unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
                 let own = session.as_ref().and_then(own_client_id);
                 let actions = match own {
                     Some(own) => {
