@@ -408,10 +408,19 @@ mod velopack_backend {
         if std::path::Path::new(text).is_dir() {
             return Ok(Box::new(sources::FileSource::new(text)));
         }
-        if text.starts_with("https://github.com/") && text.len() < 200 {
-            return Ok(Box::new(sources::GithubSource::new(text, None, false)));
+        if let Some(url) = latest_download_url(text) {
+            return Ok(Box::new(sources::HttpSource::new(url)));
         }
         Err("the update source is not a GitHub repository or a folder".to_string())
+    }
+
+    /// Where the newest release's files are served. These links are not the
+    /// GitHub API, which refuses (403) after 60 anonymous requests an hour from
+    /// one address.
+    pub(super) fn latest_download_url(text: &str) -> Option<String> {
+        let repository = text.trim_end_matches('/');
+        (repository.starts_with("https://github.com/") && repository.len() < 200)
+            .then(|| format!("{repository}/releases/latest/download/"))
     }
 
     /// Fails when this copy was not installed by the installer.
@@ -499,6 +508,18 @@ mod tests {
             notes: "Notas".into(),
             size_bytes: 1_000,
         }
+    }
+
+    #[test]
+    fn a_repository_is_read_through_its_download_links_not_the_api() {
+        assert_eq!(
+            velopack_backend::latest_download_url("https://github.com/owner/name/").as_deref(),
+            Some("https://github.com/owner/name/releases/latest/download/")
+        );
+        assert_eq!(
+            velopack_backend::latest_download_url("http://example.org"),
+            None
+        );
     }
 
     /// Scripted answers, one per call.

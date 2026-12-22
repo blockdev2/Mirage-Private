@@ -4,6 +4,11 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Update checks no longer fail with error 403.** They use the release's
+  download links, which GitHub does not count against its hourly limit.
+
+## 0.2.11
+
 - **Channels are entered with a double click**; one click now folds them.
   Double-clicking a saved server's channel connects straight into it, and its
   chat history moved to the right-click menu.
