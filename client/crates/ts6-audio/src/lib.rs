@@ -24,6 +24,8 @@ pub mod meter;
 pub mod mixer;
 pub mod playback;
 pub mod resample;
+#[cfg(windows)]
+mod session_name;
 pub mod stream_audio;
 pub mod system_audio;
 pub mod tone;

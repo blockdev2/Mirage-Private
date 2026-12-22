@@ -2,7 +2,11 @@
 //!
 //! A worker thread owns everything slow (the network, the download) and the
 //! window only reads a small state and sends commands, so the interface never
-//! waits. The real backend is Velopack, which exists only for a copy that the
+//! waits. With automatic updates on, the same thread keeps the schedule: it
+//! looks a few seconds after start-up and then a few times a day, also while
+//! the window is hidden next to the clock, and downloads what it finds. A
+//! downloaded update is installed on the next start, or at once on request.
+//! The real backend is Velopack, which exists only for a copy that the
 //! installer put on this computer; a portable or development copy reports
 //! [`UpdateState::Unavailable`] and keeps working as before.
 //!
@@ -10,13 +14,26 @@
 //! overrides it with another repository URL or a local folder, which is how the
 //! whole flow is tested without the network. No credential is ever involved.
 
-use std::sync::mpsc::{channel, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Public releases of Mirage.
 pub const DEFAULT_SOURCE: &str = "https://github.com/blockdev2/Mirage-Private";
 /// Overrides [`DEFAULT_SOURCE`]: a repository URL or a folder holding a release.
 pub const SOURCE_ENV: &str = "MIRAGE_UPDATE_URL";
+
+/// From start-up (or from turning automatic updates on) to the first look.
+#[cfg(not(test))]
+const FIRST_CHECK: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const FIRST_CHECK: Duration = Duration::from_millis(10);
+/// Between automatic looks while the app stays open.
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// After a failed automatic look or download; doubles up to `RETRY_LIMIT`.
+const RETRY_FIRST: Duration = Duration::from_secs(5 * 60);
+const RETRY_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// What the window shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +66,7 @@ enum Command {
     Check,
     Download,
     Apply,
+    Automatic(bool),
 }
 
 /// What an update backend must do. Kept small so tests can script it.
@@ -69,6 +87,8 @@ pub struct Updater {
     state: Arc<Mutex<UpdateState>>,
     commands: Option<Sender<Command>>,
     current_version: String,
+    /// Unix seconds of the last answered or failed look; 0 before the first.
+    checked: Arc<AtomicU64>,
 }
 
 impl Updater {
@@ -87,92 +107,47 @@ impl Updater {
                 state: Arc::new(Mutex::new(UpdateState::Unavailable)),
                 commands: None,
                 current_version: env!("CARGO_PKG_VERSION").to_string(),
+                checked: Default::default(),
             },
         }
     }
 
     pub fn with_backend<B: Backend>(
-        mut backend: B,
+        backend: B,
         current_version: String,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let state = Arc::new(Mutex::new(UpdateState::Idle));
+        let checked = Arc::new(AtomicU64::new(0));
         let (commands, inbox) = channel::<Command>();
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(notify);
-        let shared = Arc::clone(&state);
-        std::thread::spawn(move || {
-            let set = |next: UpdateState| {
-                *shared.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                notify();
-            };
-            let mut found: Option<(B::Update, Release)> = None;
-            let mut downloaded = false;
-            while let Ok(command) = inbox.recv() {
-                match command {
-                    Command::Check => {
-                        set(UpdateState::Checking);
-                        downloaded = false;
-                        match backend.check() {
-                            Ok(Some((update, release))) => {
-                                set(UpdateState::Available(release.clone()));
-                                found = Some((update, release));
-                            }
-                            Ok(None) => {
-                                found = None;
-                                set(UpdateState::UpToDate);
-                            }
-                            Err(error) => {
-                                found = None;
-                                set(UpdateState::Failed(error));
-                            }
-                        }
-                    }
-                    Command::Download => {
-                        let Some((update, release)) = &found else {
-                            continue;
-                        };
-                        set(UpdateState::Downloading { percent: 0 });
-                        let progress_state = Arc::clone(&shared);
-                        let progress_notify = Arc::clone(&notify);
-                        let progress: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |percent| {
-                            *progress_state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                UpdateState::Downloading {
-                                    percent: percent.min(100),
-                                };
-                            progress_notify();
-                        });
-                        match backend.download(update, progress) {
-                            Ok(()) => {
-                                downloaded = true;
-                                set(UpdateState::Ready(release.clone()));
-                            }
-                            // The installed version is untouched; offer the
-                            // update again.
-                            Err(error) => {
-                                set(UpdateState::Failed(error));
-                            }
-                        }
-                    }
-                    Command::Apply => {
-                        let Some((update, _)) = &found else {
-                            continue;
-                        };
-                        if !downloaded {
-                            continue;
-                        }
-                        match backend.apply(update) {
-                            Ok(()) => set(UpdateState::Restarting),
-                            Err(error) => set(UpdateState::Failed(error)),
-                        }
-                    }
-                }
-            }
-        });
+        let worker = Worker {
+            backend,
+            state: Arc::clone(&state),
+            checked: Arc::clone(&checked),
+            notify: Arc::new(notify),
+            found: None,
+            ready: None,
+            automatic: false,
+            next_check: None,
+            retry: RETRY_FIRST,
+        };
+        std::thread::spawn(move || worker.run(inbox));
         Self {
             state,
             commands: Some(commands),
             current_version,
+            checked,
         }
+    }
+
+    /// Whether to look and download by itself.
+    pub fn set_automatic(&self, on: bool) {
+        self.send(Command::Automatic(on));
+    }
+
+    /// Unix seconds of the last look, 0 when none ran yet.
+    pub fn last_checked(&self) -> u64 {
+        self.checked.load(Ordering::Relaxed)
     }
 
     pub fn state(&self) -> UpdateState {
@@ -210,6 +185,150 @@ impl Updater {
             let _ = commands.send(command);
         }
     }
+}
+
+/// The thread behind [`Updater`]: the only one that talks to the backend.
+struct Worker<B: Backend> {
+    backend: B,
+    state: Arc<Mutex<UpdateState>>,
+    checked: Arc<AtomicU64>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    /// A newer release not downloaded yet.
+    found: Option<(B::Update, Release)>,
+    /// The release on disk, waiting for a restart. Later looks and failures
+    /// keep showing it: it stays installable whatever the network does.
+    ready: Option<(B::Update, Release)>,
+    automatic: bool,
+    next_check: Option<Instant>,
+    retry: Duration,
+}
+
+impl<B: Backend> Worker<B> {
+    fn run(mut self, inbox: Receiver<Command>) {
+        loop {
+            let command = match self.next_check.filter(|_| self.automatic) {
+                Some(at) => {
+                    match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => Command::Check,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+                None => match inbox.recv() {
+                    Ok(command) => command,
+                    Err(_) => break,
+                },
+            };
+            match command {
+                Command::Check => self.check(),
+                Command::Download => self.download(),
+                Command::Apply => self.apply(),
+                Command::Automatic(on) => {
+                    self.automatic = on;
+                    self.next_check = on.then(|| Instant::now() + FIRST_CHECK);
+                }
+            }
+        }
+    }
+
+    fn set(&self, next: UpdateState) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        (self.notify)();
+    }
+
+    /// Shows `next`, unless a downloaded release is already on offer.
+    fn set_unless_ready(&self, next: UpdateState) {
+        match &self.ready {
+            Some((_, release)) => self.set(UpdateState::Ready(release.clone())),
+            None => self.set(next),
+        }
+    }
+
+    fn check(&mut self) {
+        if self.ready.is_none() {
+            self.set(UpdateState::Checking);
+        }
+        let answer = self.backend.check();
+        self.checked.store(unix_now(), Ordering::Relaxed);
+        match answer {
+            Ok(found) => {
+                self.retry = RETRY_FIRST;
+                self.next_check = Some(Instant::now() + CHECK_EVERY);
+                // The one already downloaded is not news.
+                let found = found.filter(|(_, release)| {
+                    self.ready
+                        .as_ref()
+                        .is_none_or(|(_, ready)| ready.version != release.version)
+                });
+                match found {
+                    Some((update, release)) => {
+                        self.set_unless_ready(UpdateState::Available(release.clone()));
+                        self.found = Some((update, release));
+                        if self.automatic {
+                            self.download();
+                        }
+                    }
+                    None => {
+                        self.found = None;
+                        self.set_unless_ready(UpdateState::UpToDate);
+                    }
+                }
+            }
+            Err(error) => {
+                self.found = None;
+                self.back_off();
+                self.set_unless_ready(UpdateState::Failed(error));
+            }
+        }
+    }
+
+    fn download(&mut self) {
+        let Some((update, release)) = self.found.take() else {
+            return;
+        };
+        self.set(UpdateState::Downloading { percent: 0 });
+        let state = Arc::clone(&self.state);
+        let notify = Arc::clone(&self.notify);
+        let progress: Arc<dyn Fn(u8) + Send + Sync> = Arc::new(move |percent| {
+            *state.lock().unwrap_or_else(|e| e.into_inner()) = UpdateState::Downloading {
+                percent: percent.min(100),
+            };
+            notify();
+        });
+        match self.backend.download(&update, progress) {
+            Ok(()) => {
+                self.set(UpdateState::Ready(release.clone()));
+                self.ready = Some((update, release));
+            }
+            // The installed version is untouched; look and try again later.
+            Err(error) => {
+                self.found = Some((update, release));
+                self.back_off();
+                self.set_unless_ready(UpdateState::Failed(error));
+            }
+        }
+    }
+
+    fn apply(&mut self) {
+        let Some((update, _)) = &self.ready else {
+            return;
+        };
+        match self.backend.apply(update) {
+            Ok(()) => self.set(UpdateState::Restarting),
+            Err(error) => self.set(UpdateState::Failed(error)),
+        }
+    }
+
+    fn back_off(&mut self) {
+        self.next_check = Some(Instant::now() + self.retry);
+        self.retry = (self.retry * 2).min(RETRY_LIMIT);
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A scripted backend for photographing the updates page (debug builds).
@@ -476,6 +595,43 @@ mod tests {
         updater.apply();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(*applied.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn automatic_updates_look_and_download_by_themselves() {
+        let (updater, applied) = updater(vec![Ok(Some(release("0.2.0")))], Ok(()));
+        updater.set_automatic(true);
+        wait_for(&updater, |s| matches!(s, UpdateState::Ready(_)));
+        assert!(updater.last_checked() > 0);
+        assert_eq!(
+            *applied.lock().unwrap(),
+            0,
+            "installing waits for a restart"
+        );
+    }
+
+    #[test]
+    fn a_downloaded_release_survives_later_looks() {
+        let (updater, applied) = updater(
+            vec![
+                Ok(Some(release("0.2.0"))),
+                Ok(Some(release("0.2.0"))),
+                Err("sem rede".into()),
+            ],
+            Ok(()),
+        );
+        updater.check();
+        wait_for(&updater, |s| matches!(s, UpdateState::Available(_)));
+        updater.download();
+        wait_for(&updater, |s| matches!(s, UpdateState::Ready(_)));
+        for _ in 0..2 {
+            updater.check();
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(updater.state(), UpdateState::Ready(release("0.2.0")));
+        }
+        updater.apply();
+        wait_for(&updater, |s| *s == UpdateState::Restarting);
+        assert_eq!(*applied.lock().unwrap(), 1);
     }
 
     #[test]

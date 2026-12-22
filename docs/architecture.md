@@ -29,7 +29,7 @@ flowchart LR
 | `ts6-bridge` | Axum loopback HTTP/static assets/WebSocket, shared command channel, broadcast events, one session owner |
 | `ts6-stream` | webrtc-rs publisher and viewer peers; exchange SDP and `Signal` values only, never touch the session |
 | `ts6-bridge/src/share.rs`, `share_media.rs` | Our own screen share: a pure signaling state machine (`setupstream`, `respondjoinstreamrequest`, `streamsignaling`, `stopstream`) and a worker thread owning the capture and one `ts6-stream` publisher per viewer |
-| `ts6-capture` | Windows Graphics Capture on the capture thread, D3D11 video-processor scaling to NV12, hardware Media Foundation H.264 encoder, bounded unit channel; never touches the session |
+| `ts6-capture` | Windows Graphics Capture where its border can be hidden, otherwise Desktop Duplication (monitors) or `PrintWindow` (windows) with Graphics Capture as the last resort; D3D11 video-processor scaling to NV12, hardware Media Foundation H.264 encoder, bounded unit channel; never touches the session |
 | `ts6-bridge/src/audio.rs` | Bridge audio configuration, counters, optional synthetic tone, PTT orchestration |
 | `ts6-bridge/src/protocol.rs` | Serde command/event wire schema; mirrored by UI `src/types.ts` |
 | `apps/desktop` | Native eframe/egui frontend; communicates with the bridge over loopback WebSocket |
@@ -97,15 +97,24 @@ frontend has no saved-server list.
 # Desktop saved-server presentation
 
 The desktop sidebar labels saved server rows even while collapsed and shows an
-expansion indicator. The expanded tree shows when the state was last seen.
-The live server row labels the ongoing voice connection, and saved channel
-transcripts identify themselves as read-only.
+expansion indicator. The expanded tree shows when the state was last seen. A
+single click folds a channel; a double click connects and enters it. The live
+server row labels the ongoing voice connection, and saved channel transcripts,
+opened from the channel's menu, identify themselves as read-only.
 
 The desktop sends its PTT mode explicitly: an empty or invalid key in PTT
 mode blocks microphone transmission. The share picker only starts a source
 listed on the active tab.
 The bridge also blocks local transmission on microphone mute and drops queued
 capture frames before resuming.
+
+Mute and deafen changes are paced: the bridge closes the microphone at once,
+sends the server only the latest choice, retries a refusal and, when the server
+keeps refusing, settles on the quieter state and tells the frontend.
+
+Up to two streams can be watched at once. The bridge keeps one slot per stream
+(registry, viewer worker, frame slot and audio sink), and commands and state
+events name the watched client.
 
 A new stream announcement from another participant in the current channel
 plays a local cue. Stream information replies and duplicate announcements do

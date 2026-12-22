@@ -106,9 +106,25 @@ impl Default for Previews {
 /// a copy of the screen, not the encoded stream (no decoder needed).
 const PANEL_PREVIEW_EVERY: Duration = Duration::from_millis(66);
 const PANEL_PREVIEW_SIZE: (u32, u32) = (640, 360);
-/// The stage can be much wider, so it keeps more detail and a lower rate.
-const STAGE_PREVIEW_EVERY: Duration = Duration::from_millis(100);
-const STAGE_PREVIEW_SIZE: (u32, u32) = (960, 540);
+/// The stage is large, so its picture is taken at the pixels it covers, never
+/// more than this (nor than the source itself).
+const STAGE_PREVIEW_EVERY: Duration = Duration::from_millis(66);
+const STAGE_PREVIEW_MOST: (u32, u32) = (2560, 1440);
+/// Stage sizes are rounded up to this, so resizing does not churn textures.
+const STAGE_PREVIEW_STEP: u32 = 64;
+
+/// The picture to take for a stage covering `pixels` of the display.
+fn stage_preview_size(pixels: egui::Vec2) -> (u32, u32) {
+    let round = |length: f32, most: u32| {
+        (length.max(1.0) as u32)
+            .next_multiple_of(STAGE_PREVIEW_STEP)
+            .min(most)
+    };
+    (
+        round(pixels.x, STAGE_PREVIEW_MOST.0),
+        round(pixels.y, STAGE_PREVIEW_MOST.1),
+    )
+}
 
 impl Previews {
     pub(super) fn live() -> Self {
@@ -119,11 +135,10 @@ impl Previews {
         }
     }
 
-    /// The stage's own-share view: sharper than the small panel preview.
+    /// The stage's own-share view: as sharp as the space it is drawn in.
     pub(super) fn stage() -> Self {
         Self {
             every: STAGE_PREVIEW_EVERY,
-            size: STAGE_PREVIEW_SIZE,
             ..Self::default()
         }
     }
@@ -133,7 +148,9 @@ impl Previews {
         &mut self,
         ctx: &egui::Context,
         source: Option<Source>,
+        pixels: egui::Vec2,
     ) -> Option<egui::TextureHandle> {
+        self.size = stage_preview_size(pixels);
         self.refresh(ctx, source.into_iter().collect());
         source.and_then(|s| self.get(s).cloned())
     }
@@ -730,7 +747,9 @@ impl App {
         // Our share ended (not just restarting): close the view of it.
         let ended = matches!(update.state.as_str(), "stopped" | "failed");
         if ended && self.share_restart.is_none() && self.watching_self() {
-            self.watching = None;
+            if let Some(own) = self.snapshot.as_ref().map(|s| s.own_client_id) {
+                self.stop_watching(own);
+            }
         }
         match update.state.as_str() {
             "starting" => self.sharing = Some(Sharing::Starting),
@@ -1181,6 +1200,14 @@ mod tests {
         assert!(title.starts_with(&"á".repeat(44)));
         assert!(title.ends_with('…'));
         assert!(!title.contains(&"á".repeat(45)));
+    }
+
+    #[test]
+    fn the_stage_preview_matches_the_pixels_it_covers() {
+        use super::stage_preview_size;
+        assert_eq!(stage_preview_size(egui::vec2(1500.0, 844.0)), (1536, 896));
+        assert_eq!(stage_preview_size(egui::vec2(4000.0, 2000.0)), (2560, 1440));
+        assert_eq!(stage_preview_size(egui::vec2(0.0, 0.0)), (64, 64));
     }
 
     #[test]

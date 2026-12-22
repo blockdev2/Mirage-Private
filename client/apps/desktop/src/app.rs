@@ -100,6 +100,27 @@ struct ImageViewer {
     offset: egui::Vec2,
 }
 
+/// What a click on a channel row asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowClick {
+    /// Double click (or the keyboard): go into the channel.
+    Enter,
+    /// A single click: collapse or expand it.
+    Fold,
+}
+
+fn row_click(response: &egui::Response) -> Option<RowClick> {
+    if response.double_clicked() {
+        Some(RowClick::Enter)
+    } else if !response.clicked() {
+        None
+    } else if response.clicked_by(egui::PointerButton::Primary) {
+        Some(RowClick::Fold)
+    } else {
+        Some(RowClick::Enter)
+    }
+}
+
 /// Read-only channel history opened from a saved server's cached tree.
 struct CachedChat {
     address: String,
@@ -281,6 +302,8 @@ pub struct App {
     auto_connecting: bool,
     /// The channel we were in when the connection was lost, to go back to.
     rejoin: Option<u64>,
+    /// A channel double-clicked in a saved server, entered once connected.
+    join_on_connect: Option<u64>,
     /// The password the current server was joined with, kept in memory so a
     /// reconnection can send it; never read from the form again.
     session_password: Option<String>,
@@ -291,7 +314,10 @@ pub struct App {
     /// The message being typed in the status menu.
     away_draft: String,
     /// The screen stream being watched, if any.
-    watching: Option<stream::Watching>,
+    /// The streams being watched, at most two.
+    watching: Vec<stream::Watching>,
+    /// The streams take the participants' strip too.
+    stream_focus: bool,
     /// Whether the window is currently fullscreen because of a stream.
     window_fullscreen: bool,
     /// Our own screen share, as the bridge last reported it.
@@ -341,9 +367,6 @@ pub struct App {
     show_logs: bool,
     /// In-app updates; see `updater.rs`.
     updater: crate::updater::Updater,
-    /// When the window opened, for the one automatic update check.
-    opened_at: Instant,
-    startup_update_check: bool,
 }
 
 impl App {
@@ -369,6 +392,11 @@ impl App {
             .map(|e| e.address.clone())
             .unwrap_or_default();
         let selected_favorite = store.favorite_for(&address).map(|f| f.id.clone());
+        let updater = {
+            let ctx = cc.egui_ctx.clone();
+            crate::updater::Updater::start(move || ctx.request_repaint())
+        };
+        updater.set_automatic(!store.data.skip_update_check);
         Self {
             store,
             section: Section::Home,
@@ -435,11 +463,13 @@ impl App {
             reconnect: None,
             auto_connecting: false,
             rejoin: None,
+            join_on_connect: None,
             session_password: None,
             auto_away: false,
             idle_checked: Instant::now(),
             away_draft: String::new(),
-            watching: None,
+            watching: Vec::new(),
+            stream_focus: false,
             window_fullscreen: false,
             sharing: None,
             share_picker: None,
@@ -463,12 +493,7 @@ impl App {
             address_focused: false,
             profile_edit: settings::ProfileEdit::default(),
             show_logs: false,
-            updater: {
-                let ctx = cc.egui_ctx.clone();
-                crate::updater::Updater::start(move || ctx.request_repaint())
-            },
-            opened_at: Instant::now(),
-            startup_update_check: false,
+            updater,
         }
     }
 
@@ -567,7 +592,8 @@ impl App {
                     }
                     self.snapshot = None;
                     self.audio = None;
-                    self.watching = None;
+                    self.watching.clear();
+                    self.stream_focus = false;
                     self.sharing = None;
                     self.session_started = None;
                     self.call_channel = None;
@@ -647,6 +673,14 @@ impl App {
                         });
                     }
                 }
+                if let Some(wanted) = self.join_on_connect.take() {
+                    let here = self.own_channel(&snapshot);
+                    if let Some(channel) = snapshot.channels.iter().find(|c| c.id == wanted) {
+                        if here != Some(wanted) {
+                            self.join_channel(channel);
+                        }
+                    }
+                }
                 if let Some(address) = self.session_address.clone() {
                     self.store.remember_server(
                         &address,
@@ -685,6 +719,10 @@ impl App {
                 self.audio = Some(*audio);
             }
             BridgeEvent::Devices { devices } => self.devices = devices,
+            BridgeEvent::Switches { input, output } => {
+                self.mic_muted = input;
+                self.output_muted = output;
+            }
             BridgeEvent::ConnectionInfo { client, info } => {
                 if let (Some(view), Some(info)) = (self.info_view.as_mut(), info) {
                     if view.client == client {
@@ -958,7 +996,7 @@ impl App {
         }
         if crate::tray::take_update_request() {
             self.open_settings(settings::Page::Updates);
-            self.check_updates();
+            self.updater.check();
         }
         if ctx.input(|i| i.viewport().close_requested())
             && !self.store.data.quit_on_close
@@ -1043,13 +1081,13 @@ impl eframe::App for App {
         }
 
         self.sync_stream_fullscreen(&ctx);
-        if self.watching.as_ref().is_some_and(|w| w.fullscreen) {
+        if let Some(client) = self.fullscreen_stream() {
             // The stream alone, edge to edge. Esc or the corner button returns.
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK))
                 .show(ui, |ui| {
                     let stage = ui.max_rect();
-                    self.stream_stage(ui, stage);
+                    self.stream_stage(ui, stage, client);
                 });
             self.dialogs(&ctx);
             return;
@@ -1304,6 +1342,22 @@ impl App {
         }
     }
 
+    /// Moves to a channel of the server in the call, asking for its password.
+    fn join_channel(&mut self, channel: &ChannelInfo) {
+        if channel.has_password {
+            self.admin.dialog = Some(admin::AdminDialog::JoinPassword {
+                channel: channel.id,
+                name: channel.name.clone(),
+                password: String::new(),
+            });
+        } else {
+            self.send(Command::Join {
+                channel: channel.id.to_string(),
+                password: None,
+            });
+        }
+    }
+
     fn channel_node(
         &mut self,
         ui: &mut egui::Ui,
@@ -1416,30 +1470,24 @@ impl App {
         }
         self.channel_menu(&response, channel);
 
-        if response.clicked() {
-            let on_caret = response
-                .interact_pointer_pos()
-                .is_some_and(|pos| pos.x < rect.left() + 30.0 + indent);
-            if (on_caret || selected) && expandable {
-                self.open_channels.insert(channel.id, !open);
-            } else if !selected {
+        match row_click(&response) {
+            Some(RowClick::Enter) => {
                 self.open_channels.insert(channel.id, true);
-                if channel.has_password {
-                    self.admin.dialog = Some(admin::AdminDialog::JoinPassword {
-                        channel: channel.id,
-                        name: channel.name.clone(),
-                        password: String::new(),
-                    });
-                } else {
-                    self.send(Command::Join {
-                        channel: channel.id.to_string(),
-                        password: None,
-                    });
+                if !selected {
+                    self.join_channel(channel);
                 }
-            }
-            if !(on_caret && expandable) {
                 self.section = Section::Voice;
             }
+            Some(RowClick::Fold) => {
+                if expandable {
+                    self.open_channels.insert(channel.id, !open);
+                }
+                // Our own channel also brings the call screen back.
+                if selected {
+                    self.section = Section::Voice;
+                }
+            }
+            None => {}
         }
 
         if !open {
@@ -1846,7 +1894,7 @@ impl App {
 
         // The cards sit in one centered column. A focused stream may use the
         // whole main area instead.
-        let focus = self.watching.as_ref().is_some_and(|w| w.focus);
+        let focus = self.stream_focus;
         let width = content_width(ui.available_width(), focus);
         let left = ui.max_rect().left() + ((ui.available_width() - width) / 2.0).max(0.0);
         let area = Rect::from_min_size(
@@ -1966,7 +2014,7 @@ impl App {
         let room = slot
             .unwrap_or_else(|| ui.available_height() - reserve)
             .max(CARD_MIN_HEIGHT);
-        if self.watching.is_some() {
+        if !self.watching.is_empty() {
             let room = slot.unwrap_or(room);
             self.watching_area(ui, participants, room);
             return;
@@ -2037,6 +2085,27 @@ impl App {
                         }
                     });
                 }
+            });
+    }
+
+    /// One row of small cards under the streams, scrolling sideways when the
+    /// people do not fit.
+    fn participant_strip(&mut self, ui: &mut egui::Ui, participants: &[&ClientInfo], height: f32) {
+        let width = (height * 16.0 / 9.0).max(CARD_MIN_WIDTH.min(ui.available_width()));
+        let count = participants.len() as f32;
+        let row = count * width + (count - 1.0).max(0.0) * CARD_GAP;
+        egui::ScrollArea::horizontal()
+            .id_salt("participant_strip")
+            .auto_shrink([false, true])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = CARD_GAP;
+                    ui.add_space(((ui.available_width() - row) / 2.0).max(0.0));
+                    for client in participants {
+                        self.participant_card(ui, client, width, height);
+                    }
+                });
             });
     }
 
@@ -2133,10 +2202,7 @@ impl App {
         // Someone sharing their screen: badge, and a click watches it.
         if client.is_streaming {
             stream::live_badge(painter, rect.left_top() + vec2(10.0, 10.0), t.live_badge);
-            let watched = self
-                .watching
-                .as_ref()
-                .is_some_and(|w| w.client == client.id);
+            let watched = self.watching.iter().any(|w| w.client == client.id);
             // Our own card opens what we are sharing, like the others' do.
             if !watched {
                 let response = response.on_hover_text(t.watch_stream);

@@ -564,13 +564,18 @@ fn capture_source(chosen: CaptureSource, quality: Quality) -> Result<Source, Sha
         .name("screen-capture".into())
         .spawn(move || {
             let config = quality.apply(CaptureConfig {
-                // No border around what is shared, where Windows can hide it.
-                border: false,
                 source: chosen,
                 ..CaptureConfig::default()
             });
             let mut capture = match ScreenCapture::start(config) {
-                Ok(capture) => capture,
+                Ok(capture) => {
+                    tracing::info!(
+                        method = capture.method(),
+                        fallback = capture.fallback_reason(),
+                        "screen capture started"
+                    );
+                    capture
+                }
                 Err(error) => {
                     tracing::warn!(%error, "screen capture could not start");
                     let _ = ready_tx.send(false);

@@ -5,6 +5,7 @@
 //! session, and the picture never leaves this process.
 
 use crate::config::CaptureSource;
+use crate::desktop::{contains, draw_pointer, pointer};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC,
@@ -126,20 +127,29 @@ unsafe fn copy_scaled(
                 let scaled = match window {
                     // The screen can be stretched straight into the small
                     // bitmap, skipping a full-size copy just to shrink it.
-                    None => StretchBlt(
-                        target,
-                        0,
-                        0,
-                        width as i32,
-                        height as i32,
-                        Some(screen),
-                        rect.left,
-                        rect.top,
-                        full.0 as i32,
-                        full.1 as i32,
-                        SRCCOPY,
-                    )
-                    .as_bool(),
+                    // The copy leaves the pointer out, so it is drawn on top.
+                    None => {
+                        let scaled = StretchBlt(
+                            target,
+                            0,
+                            0,
+                            width as i32,
+                            height as i32,
+                            Some(screen),
+                            rect.left,
+                            rect.top,
+                            full.0 as i32,
+                            full.1 as i32,
+                            SRCCOPY,
+                        )
+                        .as_bool();
+                        let over = |x, y| contains(rect, x, y);
+                        if let Some(pointer) = pointer().filter(|p| over(p.tip().x, p.tip().y)) {
+                            let scale = f64::from(width) / f64::from(full.0);
+                            draw_pointer(target, pointer, (rect.left, rect.top), scale);
+                        }
+                        scaled
+                    }
                     // A window is painted at its own size first; only then can
                     // it be scaled down.
                     Some(hwnd) => {
@@ -150,6 +160,9 @@ unsafe fn copy_scaled(
                         let printed =
                             PrintWindow(hwnd, source, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT))
                                 .as_bool();
+                        if let Some(pointer) = pointer().filter(|p| p.is_over(hwnd, rect)) {
+                            draw_pointer(source, pointer, (rect.left, rect.top), 1.0);
+                        }
                         let scaled = printed
                             && StretchBlt(
                                 target,

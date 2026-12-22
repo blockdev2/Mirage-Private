@@ -1,8 +1,9 @@
 //! Windows screen capture and GPU H.264 encoding for TeamSpeak 6 streams.
 //!
-//! Windows Graphics Capture frames are scaled and converted on the GPU and
-//! encoded by a hardware Media Foundation transform into Annex-B access
-//! units, with no CPU readback of the picture. The units are the input of a
+//! Captured frames are scaled and converted on the GPU and encoded by a
+//! hardware Media Foundation transform into Annex-B access units. Windows 11
+//! captures with Windows Graphics Capture; older versions, which would draw a
+//! yellow border around it, use `desktop` instead. The units are the input of a
 //! `ts6-stream` publisher. Only hardware encoders are used.
 //!
 //! The pure helpers (`config`, `nal`) build everywhere; the GPU parts exist
@@ -15,6 +16,8 @@ pub mod nal;
 mod capture;
 #[cfg(windows)]
 mod convert;
+#[cfg(windows)]
+mod desktop;
 #[cfg(windows)]
 mod encoder;
 #[cfg(windows)]

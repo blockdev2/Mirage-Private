@@ -33,41 +33,18 @@ impl App {
         )
     }
 
-    /// Once per frame: the one automatic check a few seconds after start-up,
-    /// and closing the window when the updater is about to relaunch the app.
+    /// Once per frame: remembering when the updater last looked, and closing
+    /// the window when it is about to relaunch the app. The schedule itself is
+    /// the updater's, so it runs with the window hidden too.
     pub(super) fn update_housekeeping(&mut self, ctx: &egui::Context) {
-        const START_UP_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
-        if !self.startup_update_check {
-            match START_UP_DELAY.checked_sub(self.opened_at.elapsed()) {
-                Some(wait) => ctx.request_repaint_after(wait),
-                None => {
-                    self.startup_update_check = true;
-                    if !self.store.data.skip_update_check {
-                        self.check_updates();
-                    }
-                }
-            }
-        } else if !self.store.data.skip_update_check
-            && crate::store::now_secs().saturating_sub(self.store.data.last_update_check)
-                >= DAILY_CHECK_SECS
-            && matches!(
-                self.updater.state(),
-                UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed(_)
-            )
-        {
-            // Left open for days: look again once a day.
-            self.check_updates();
+        let checked = self.updater.last_checked();
+        if checked > self.store.data.last_update_check {
+            self.store.data.last_update_check = checked;
+            self.store.save();
         }
         if self.updater.state() == UpdateState::Restarting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-    }
-
-    /// Looks for an update and remembers when, for the daily check and the page.
-    pub(super) fn check_updates(&mut self) {
-        self.updater.check();
-        self.store.data.last_update_check = crate::store::now_secs();
-        self.store.save();
     }
 
     pub(super) fn updates_page(&mut self, ui: &mut Ui) {
@@ -76,7 +53,7 @@ impl App {
         // Looking when the page opens is what people expect; once per opening.
         if state == UpdateState::Idle && !self.profile_edit.updates_checked {
             self.profile_edit.updates_checked = true;
-            self.check_updates();
+            self.updater.check();
         }
         let mut action = None;
         ui.add_space(14.0);
@@ -159,6 +136,7 @@ impl App {
                 let mut on = !self.store.data.skip_update_check;
                 if theme::toggle(ui, &mut on, t.upd_auto).changed() {
                     self.store.data.skip_update_check = !on;
+                    self.updater.set_automatic(on);
                     self.store.save();
                 }
             });
@@ -168,7 +146,7 @@ impl App {
         });
 
         match action {
-            Some(Action::Check) => self.check_updates(),
+            Some(Action::Check) => self.updater.check(),
             Some(Action::Download) => self.updater.download(),
             Some(Action::Restart) => self.updater.apply(),
             Some(Action::OpenDownloads) => ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
@@ -258,9 +236,6 @@ fn release_notes(ui: &mut Ui, t: &crate::strings::Strings, release: &Release) {
     let shown: String = notes.chars().take(1200).collect();
     ui.label(RichText::new(shown).size(13.5).color(theme::TEXT_2));
 }
-
-/// Seconds between automatic checks while the app stays open.
-const DAILY_CHECK_SECS: u64 = 24 * 60 * 60;
 
 /// A small pill naming where things stand.
 fn state_chip(ui: &mut Ui, t: &crate::strings::Strings, state: &UpdateState) {

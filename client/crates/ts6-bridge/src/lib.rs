@@ -10,6 +10,7 @@
 
 mod audio;
 mod media;
+mod mute;
 mod probe;
 mod protocol;
 mod share;
@@ -325,36 +326,84 @@ fn log(events: &broadcast::Sender<String>, level: &str, text: impl Into<String>)
     );
 }
 
-/// Compares our channel's members with the last snapshot: someone new means a
-/// join sound, someone gone a leave sound. Moving channels ourselves sounds as
-/// a join; the first snapshot of a session is silent.
+/// Who was in our channel at the last snapshot, with each one's microphone
+/// and sound switches.
+type Members = Option<(u64, std::collections::HashMap<u16, (bool, bool)>)>;
+
+/// Compares our channel with the last snapshot: someone new means a join sound,
+/// someone gone a leave sound, someone's switch moving a soft tick. Moving
+/// channels ourselves sounds as a join; the first snapshot of a session is
+/// silent. With our own sound off the ticks stay silent.
 fn membership_cue(
-    members: &mut Option<(u64, std::collections::HashSet<u16>)>,
+    members: &mut Members,
     snapshot: &ts6_core::Snapshot,
 ) -> Option<ts6_audio::cues::Cue> {
     use ts6_audio::cues::Cue;
     let own = snapshot.clients.iter().find(|c| c.is_self)?;
-    let now: std::collections::HashSet<u16> = snapshot
+    let now: std::collections::HashMap<u16, (bool, bool)> = snapshot
         .clients
         .iter()
         .filter(|c| c.channel_id == own.channel_id && !c.is_self)
-        .map(|c| c.id)
+        .map(|c| (c.id, (c.input_muted, c.output_muted)))
         .collect();
     let previous = members.replace((own.channel_id, now.clone()));
     // The first snapshot of a session: we just entered the call.
     let Some((channel, before)) = previous else {
         return Some(Cue::Join);
     };
-    if channel != own.channel_id {
+    if channel != own.channel_id || now.keys().any(|id| !before.contains_key(id)) {
         return Some(Cue::Join);
     }
-    if now.difference(&before).next().is_some() {
-        Some(Cue::Join)
-    } else if before.difference(&now).next().is_some() {
-        Some(Cue::Leave)
+    if before.keys().any(|id| !now.contains_key(id)) {
+        return Some(Cue::Leave);
+    }
+    if own.output_muted {
+        return None;
+    }
+    let moved = |muted: bool| {
+        now.iter().any(|(id, &(input, output))| {
+            let (was_input, was_output) = before[id];
+            (input != was_input && input == muted) || (output != was_output && output == muted)
+        })
+    };
+    if moved(true) {
+        Some(Cue::OtherMuted)
+    } else if moved(false) {
+        Some(Cue::OtherUnmuted)
     } else {
         None
     }
+}
+
+/// Tells the server our mute switches when an update is due.
+async fn sync_switches(
+    session: &mut Session,
+    engine: &mut audio::AudioEngine,
+    events: &broadcast::Sender<String>,
+) {
+    let Some((input, output)) = engine.mute.due(std::time::Instant::now()) else {
+        return;
+    };
+    match session.set_muted(input, output).await {
+        Ok(()) => {
+            engine
+                .mute
+                .accept((input, output), std::time::Instant::now());
+            log(
+                events,
+                "info",
+                format!("muted: input={input} output={output}"),
+            );
+        }
+        Err(error) => {
+            log(events, "error", format!("mute change failed: {error:#}"));
+            if let Some((input, output)) = engine.mute.refuse(std::time::Instant::now()) {
+                engine.switch_cue(input, output);
+                protocol::publish(events, &Event::Switches { input, output });
+            }
+        }
+    }
+    engine.set_mic_muted(engine.mute.mic_closed());
 }
 
 fn publish_state(session: &mut Session, events: &broadcast::Sender<String>) {
@@ -461,11 +510,11 @@ async fn session_task(
     let mut watched: Option<u16> = None;
     let mut info_requested: Option<std::time::Instant> = None;
     // Our channel and who is in it, to sound joins and leaves.
-    let mut members: Option<(u64, std::collections::HashSet<u16>)> = None;
-    // Screen streams: signaling state, the viewer worker, and our channel
-    // (leaving it ends the watched stream).
-    let mut streams = streams::StreamRegistry::default();
-    let mut viewer: Option<stream_media::StreamWorker> = None;
+    let mut members: Members = None;
+    // Screen streams: signaling state, a viewer worker per slot, and our
+    // channel (leaving it ends the watched streams).
+    let mut streams = streams::Watches::default();
+    let mut viewers = Viewers::default();
     // Our own screen share: signaling state and the capture/peer worker.
     let mut share = share::ShareRegistry::default();
     let mut sharer: Option<share_media::ShareWorker> = None;
@@ -530,7 +579,7 @@ async fn session_task(
                                     stream_actions(
                                         actions,
                                         Some(&mut *active),
-                                        &mut viewer,
+                                        &mut viewers,
                                         &events,
                                         &internal,
                                     );
@@ -657,7 +706,7 @@ async fn session_task(
                                 stream_actions(
                                     actions,
                                     Some(&mut *active),
-                                    &mut viewer,
+                                    &mut viewers,
                                     &events,
                                     &internal,
                                 );
@@ -706,11 +755,11 @@ async fn session_task(
             members = None;
             own_channel = None;
             streams.reset();
-            viewer = None;
+            viewers = Viewers::default();
             share.reset();
             sharer = None;
             publish_share(&events, "stopped", None, 0);
-            stream_media::frame::frames().close();
+            stream_media::frame::close_all();
             engine.stop();
             media.reset();
             publish_media(&media, &events);
@@ -737,17 +786,17 @@ async fn session_task(
         let pending = match pending {
             Some(Command::WatchStream { client }) => {
                 let actions = streams.watch(client, std::time::Instant::now());
-                stream_actions(actions, session.as_mut(), &mut viewer, &events, &internal);
+                stream_actions(actions, session.as_mut(), &mut viewers, &events, &internal);
                 None
             }
-            Some(Command::StopWatching) => {
-                let actions = streams.hide();
-                stream_actions(actions, session.as_mut(), &mut viewer, &events, &internal);
+            Some(Command::StopWatching { client }) => {
+                let actions = streams.hide(client);
+                stream_actions(actions, session.as_mut(), &mut viewers, &events, &internal);
                 None
             }
-            Some(Command::StreamWorker(report)) => {
-                let actions = streams.on_worker(report);
-                stream_actions(actions, session.as_mut(), &mut viewer, &events, &internal);
+            Some(Command::StreamWorker { slot, report }) => {
+                let actions = streams.on_worker(slot, report);
+                stream_actions(actions, session.as_mut(), &mut viewers, &events, &internal);
                 None
             }
             Some(Command::ShareStart {
@@ -862,17 +911,17 @@ async fn session_task(
             // A disconnect (or a new connection) ends any watched stream.
             if session.is_none() {
                 streams.reset();
-                viewer = None;
+                viewers = Viewers::default();
                 share.reset();
                 sharer = None;
                 own_channel = None;
-                stream_media::frame::frames().close();
+                stream_media::frame::close_all();
             }
         }
         // Signaling deadlines; the loop wakes at least every tick.
         let expired = streams.tick(std::time::Instant::now());
         if !expired.is_empty() {
-            stream_actions(expired, session.as_mut(), &mut viewer, &events, &internal);
+            stream_actions(expired, session.as_mut(), &mut viewers, &events, &internal);
         }
         let expired = share.tick(std::time::Instant::now());
         if !expired.is_empty() {
@@ -891,18 +940,21 @@ async fn session_task(
     }
 }
 
-/// Carries out what the stream registry decided: server commands (fired
+/// The viewer worker of each watch slot, started on its first offer.
+type Viewers = [Option<stream_media::StreamWorker>; stream_media::MAX_WATCH];
+
+/// Carries out what the stream registries decided: server commands (fired
 /// without waiting, so voice never waits on stream signaling), viewer
 /// commands, and UI state.
 fn stream_actions(
-    actions: Vec<streams::Action>,
+    actions: streams::Slotted,
     mut session: Option<&mut Session>,
-    viewer: &mut Option<stream_media::StreamWorker>,
+    viewers: &mut Viewers,
     events: &broadcast::Sender<String>,
     internal: &mpsc::Sender<Command>,
 ) {
     use stream_media::WorkerCommand;
-    for action in actions {
+    for (slot, action) in actions {
         match action {
             streams::Action::Send(name, args) => {
                 if let Some(active) = session.as_deref_mut() {
@@ -912,8 +964,9 @@ fn stream_actions(
                 }
             }
             streams::Action::Worker(command) => {
+                let viewer = &mut viewers[slot];
                 if viewer.is_none() && matches!(command, WorkerCommand::Offer { .. }) {
-                    *viewer = spawn_viewer(internal);
+                    *viewer = spawn_viewer(internal, slot);
                 }
                 if let Some(worker) = viewer.as_ref() {
                     if worker.send(command).is_err() {
@@ -929,6 +982,7 @@ fn stream_actions(
                 events,
                 &Event::StreamState {
                     client,
+                    slot,
                     state,
                     reason,
                 },
@@ -1074,17 +1128,24 @@ fn spawn_sharer(internal: &mpsc::Sender<Command>) -> Option<share_media::ShareWo
 }
 
 /// Starts the viewer worker; its reports come back as internal commands.
-fn spawn_viewer(internal: &mpsc::Sender<Command>) -> Option<stream_media::StreamWorker> {
+fn spawn_viewer(
+    internal: &mpsc::Sender<Command>,
+    slot: usize,
+) -> Option<stream_media::StreamWorker> {
     let (reports, mut incoming) = mpsc::channel(64);
     let forward = internal.clone();
     tokio::spawn(async move {
         while let Some(report) = incoming.recv().await {
-            if forward.send(Command::StreamWorker(report)).await.is_err() {
+            if forward
+                .send(Command::StreamWorker { slot, report })
+                .await
+                .is_err()
+            {
                 break;
             }
         }
     });
-    match stream_media::StreamWorker::spawn(reports) {
+    match stream_media::StreamWorker::spawn(reports, slot) {
         Ok(worker) => Some(worker),
         Err(error) => {
             tracing::warn!(%error, "stream viewer could not start");
@@ -1114,6 +1175,8 @@ async fn apply_command(
             }
             engine.stop();
             engine.reset_counters();
+            engine.mute.new_session();
+            engine.set_mic_muted(engine.mute.mic_closed());
             media.reset();
             publish_media(media, events);
 
@@ -1484,24 +1547,15 @@ async fn apply_command(
 
         Command::Mute { input, output } => match session.as_mut() {
             Some(active) => {
-                let muted_input = input.unwrap_or(false);
-                let muted_output = output.unwrap_or(false);
-                if input == Some(true) {
-                    engine.set_mic_muted(true);
+                let (was_input, was_output) = engine.mute.wanted();
+                let input = input.unwrap_or(was_input);
+                let output = output.unwrap_or(was_output);
+                engine.mute.want(input, output);
+                engine.set_mic_muted(engine.mute.mic_closed());
+                if let Some(cue) = engine.switch_cue(input, output) {
+                    engine.play_cue(cue);
                 }
-                match active.set_muted(muted_input, muted_output).await {
-                    Ok(()) => {
-                        if input == Some(false) {
-                            engine.set_mic_muted(false);
-                        }
-                        log(
-                            events,
-                            "info",
-                            format!("muted: input={muted_input} output={muted_output}"),
-                        );
-                    }
-                    Err(error) => log(events, "error", format!("mute change failed: {error:#}")),
-                }
+                sync_switches(active, engine, events).await;
             }
             None => log(events, "warn", "not connected"),
         },
@@ -1604,12 +1658,17 @@ async fn apply_command(
         }
 
         // Nothing to do: waking the loop lets it publish fresh audio counters.
-        Command::Tick => {}
+        // A switch change held back by the pacing goes out here.
+        Command::Tick => {
+            if let Some(active) = session.as_mut() {
+                sync_switches(active, engine, events).await;
+            }
+        }
 
         // Handled by the session loop before this function.
         Command::WatchStream { .. }
-        | Command::StopWatching
-        | Command::StreamWorker(_)
+        | Command::StopWatching { .. }
+        | Command::StreamWorker { .. }
         | Command::ShareStart { .. }
         | Command::ShareStop
         | Command::ShareQuality { .. }
@@ -1948,6 +2007,25 @@ mod cue_tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_switch_moving_in_our_channel_ticks() {
+        let mut members = None;
+        let mut room = snapshot(&[(1, 5, true), (2, 5, false), (3, 6, false)]);
+        membership_cue(&mut members, &room);
+        room.clients[1].input_muted = true;
+        assert_eq!(membership_cue(&mut members, &room), Some(Cue::OtherMuted));
+        assert_eq!(membership_cue(&mut members, &room), None);
+        room.clients[1].input_muted = false;
+        assert_eq!(membership_cue(&mut members, &room), Some(Cue::OtherUnmuted));
+        // Another channel is none of our business.
+        room.clients[2].output_muted = true;
+        assert_eq!(membership_cue(&mut members, &room), None);
+        // With our own sound off, nothing ticks.
+        room.clients[0].output_muted = true;
+        room.clients[1].output_muted = true;
+        assert_eq!(membership_cue(&mut members, &room), None);
     }
 
     #[test]

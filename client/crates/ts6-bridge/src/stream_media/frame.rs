@@ -1,7 +1,8 @@
-//! The newest decoded frame of the watched stream, shared in-process with
+//! The newest decoded frame of each watched stream, shared in-process with
 //! the desktop view. Video never crosses the WebSocket.
 
 use super::decode::Frame;
+use super::MAX_WATCH;
 use std::sync::{Mutex, OnceLock};
 
 type Waker = Box<dyn Fn() + Send + Sync>;
@@ -83,10 +84,17 @@ impl FrameSlot {
     }
 }
 
-/// The process-wide slot.
-pub fn frames() -> &'static FrameSlot {
-    static SLOT: OnceLock<FrameSlot> = OnceLock::new();
-    SLOT.get_or_init(FrameSlot::default)
+/// The process-wide picture of the stream in `slot` (below `MAX_WATCH`).
+pub fn frames(slot: usize) -> &'static FrameSlot {
+    static SLOTS: OnceLock<[FrameSlot; MAX_WATCH]> = OnceLock::new();
+    &SLOTS.get_or_init(Default::default)[slot]
+}
+
+/// Ends every watched stream's picture.
+pub fn close_all() {
+    for slot in 0..MAX_WATCH {
+        frames(slot).close();
+    }
 }
 
 #[cfg(test)]

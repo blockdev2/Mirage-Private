@@ -262,11 +262,17 @@ pub enum Command {
     WatchStream {
         client: u16,
     },
-    /// Leave the watched stream.
-    StopWatching,
-    /// Internal: a report from the stream viewer worker.
+    /// Leave the stream of `client`, or every watched one without it.
+    StopWatching {
+        #[serde(default)]
+        client: Option<u16>,
+    },
+    /// Internal: a report from the viewer worker of one slot.
     #[serde(skip)]
-    StreamWorker(crate::stream_media::WorkerEvent),
+    StreamWorker {
+        slot: usize,
+        report: crate::stream_media::WorkerEvent,
+    },
     /// Share a window (`window` is its handle) or a monitor (`None`: the
     /// primary one) as a TS6 screen stream.
     ShareStart {
@@ -330,8 +336,8 @@ impl std::fmt::Debug for Command {
             Self::ChatFileDone { .. } => "ChatFileDone",
             Self::Tick => "Tick",
             Self::WatchStream { .. } => "WatchStream",
-            Self::StopWatching => "StopWatching",
-            Self::StreamWorker(_) => "StreamWorker",
+            Self::StopWatching { .. } => "StopWatching",
+            Self::StreamWorker { .. } => "StreamWorker",
             Self::ShareStart { .. } => "ShareStart",
             Self::ShareStop => "ShareStop",
             Self::ShareQuality { .. } => "ShareQuality",
@@ -433,10 +439,18 @@ pub enum Event<'a> {
     State {
         snapshot: &'a ts6_core::Snapshot,
     },
+    /// The mute switches as they really are, sent when the server kept refusing
+    /// the change that was asked for.
+    Switches {
+        input: bool,
+        output: bool,
+    },
     /// Watching a stream: `connecting | playing | ended | failed`; `reason`
     /// is `refused | timeout | unsupported | network | no_decoder` on failure.
+    /// `slot` names which of the `MAX_WATCH` pictures carries it.
     StreamState {
         client: u16,
+        slot: usize,
         state: &'a str,
         reason: Option<&'a str>,
     },
@@ -585,16 +599,19 @@ mod tests {
         let watch: Command = serde_json::from_str(r#"{"op":"watch_stream","client":302}"#).unwrap();
         assert!(matches!(watch, Command::WatchStream { client: 302 }));
         let stop: Command = serde_json::from_str(r#"{"op":"stop_watching"}"#).unwrap();
-        assert!(matches!(stop, Command::StopWatching));
+        assert!(matches!(stop, Command::StopWatching { client: None }));
+        let one: Command = serde_json::from_str(r#"{"op":"stop_watching","client":302}"#).unwrap();
+        assert!(matches!(one, Command::StopWatching { client: Some(302) }));
         let event = serde_json::to_value(Event::StreamState {
             client: 302,
+            slot: 1,
             state: "failed",
             reason: Some("refused"),
         })
         .unwrap();
         assert_eq!(
             event,
-            serde_json::json!({"ev":"stream_state","client":302,"state":"failed","reason":"refused"})
+            serde_json::json!({"ev":"stream_state","client":302,"slot":1,"state":"failed","reason":"refused"})
         );
     }
 
