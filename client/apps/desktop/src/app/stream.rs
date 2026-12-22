@@ -1,13 +1,14 @@
-//! Watching a participant's screen stream: the "AO VIVO" badge on their
-//! card, the stream view that takes the participants' area, and its states.
-//! Frames come from the embedded bridge's in-process slot, never the socket.
+//! Watching participants' screen streams, up to two at once: the "AO VIVO"
+//! badge on their tile, the views that take the participants' area, and their
+//! states. Frames come from the embedded bridge's in-process slots (one per
+//! stream), never the socket.
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, Sense, Stroke,
     UiBuilder,
 };
 use ts6_bridge::stream_media::frame::frames;
-use ts6_bridge::stream_media::{stream_audio, MAX_STREAM_VOLUME};
+use ts6_bridge::stream_media::{stream_audio, MAX_STREAM_VOLUME, MAX_WATCH};
 
 use super::peer::volume_slider;
 use super::App;
@@ -27,8 +28,6 @@ pub(super) struct Watching {
     pub state: WatchState,
     /// The stream fills the whole window.
     pub fullscreen: bool,
-    /// The stream hides the participant cards and uses the main area's width.
-    pub focus: bool,
     /// The stream is shown in its own window instead of the main one.
     pub popped: bool,
     /// The fullscreen state last sent to the separate window.
@@ -36,6 +35,24 @@ pub(super) struct Watching {
     texture: Option<egui::TextureHandle>,
     /// Sequence of the last frame shown.
     seen: u64,
+    /// The bridge's slot this stream plays in, once it says so. Our own share
+    /// has none.
+    slot: Option<usize>,
+}
+
+impl Watching {
+    fn new(client: u16, state: WatchState) -> Self {
+        Self {
+            client,
+            state,
+            fullscreen: false,
+            popped: false,
+            popped_fullscreen: false,
+            texture: None,
+            seen: 0,
+            slot: None,
+        }
+    }
 }
 
 /// The user-facing text for a failure code from the bridge.
@@ -52,8 +69,10 @@ pub(super) fn failure_text(t: &Strings, reason: Option<&str>) -> &'static str {
 
 /// Repaints the window whenever the bridge publishes a frame.
 pub(super) fn install_waker(ctx: &egui::Context) {
-    let ctx = ctx.clone();
-    frames().set_waker(Box::new(move || ctx.request_repaint()));
+    for slot in 0..MAX_WATCH {
+        let ctx = ctx.clone();
+        frames(slot).set_waker(Box::new(move || ctx.request_repaint()));
+    }
 }
 
 /// Height of the participants strip under the stream.
@@ -73,68 +92,89 @@ fn stage_height(room: f32, focus: bool) -> f32 {
     }
 }
 
+/// Where each of `count` streams goes in `area`: side by side or one above the
+/// other, whichever gives the bigger 16:9 pictures.
+fn tiles(area: Rect, count: usize) -> Vec<Rect> {
+    if count < 2 {
+        return vec![area];
+    }
+    let picture_width = |room: egui::Vec2| room.x.min(room.y * 16.0 / 9.0);
+    let side = vec2((area.width() - STRIP_GAP) / 2.0, area.height());
+    let stacked = vec2(area.width(), (area.height() - STRIP_GAP) / 2.0);
+    let (size, step) = if picture_width(side) >= picture_width(stacked) {
+        (side, vec2(side.x + STRIP_GAP, 0.0))
+    } else {
+        (stacked, vec2(0.0, stacked.y + STRIP_GAP))
+    };
+    (0..count)
+        .map(|index| Rect::from_min_size(area.min + step * index as f32, size))
+        .collect()
+}
+
 /// The focus button only exists in the main window, outside fullscreen.
 fn focus_control_visible(popped: bool, fullscreen: bool) -> bool {
     !popped && !fullscreen
 }
 
 impl App {
-    /// Whether the stream view shows our own share.
+    /// Whether one of the stream views shows our own share.
     pub(super) fn watching_self(&self) -> bool {
         let own = self.snapshot.as_ref().map(|s| s.own_client_id);
-        self.watching
-            .as_ref()
-            .is_some_and(|w| Some(w.client) == own)
+        self.watching.iter().any(|w| Some(w.client) == own)
+    }
+
+    fn watched_mut(&mut self, client: u16) -> Option<&mut Watching> {
+        self.watching.iter_mut().find(|w| w.client == client)
     }
 
     pub(super) fn watch_stream(&mut self, client: u16) {
-        if self.watching.as_ref().is_some_and(|w| w.client == client) {
+        if self.watching.iter().any(|w| w.client == client) {
             return;
+        }
+        // Full: the newest view gives way. It is stopped first, so the bridge
+        // frees the same slot the view is leaving.
+        if self.watching.len() >= MAX_WATCH {
+            if let Some(last) = self.watching.last().map(|w| w.client) {
+                self.stop_watching(last);
+            }
         }
         if self.snapshot.as_ref().map(|s| s.own_client_id) == Some(client) {
             // Our own share: shown from the screen copy, nothing to join.
-            self.watching = Some(Watching {
-                client,
-                state: WatchState::Playing,
-                fullscreen: false,
-                focus: false,
-                popped: false,
-                popped_fullscreen: false,
-                texture: None,
-                seen: 0,
-            });
+            self.watching
+                .push(Watching::new(client, WatchState::Playing));
             return;
         }
-        self.watching = Some(Watching {
-            client,
-            state: WatchState::Connecting,
-            fullscreen: false,
-            focus: false,
-            popped: false,
-            popped_fullscreen: false,
-            texture: None,
-            seen: 0,
-        });
+        self.watching
+            .push(Watching::new(client, WatchState::Connecting));
         self.send(Command::WatchStream { client });
     }
 
-    pub(super) fn stop_watching(&mut self) {
-        let own = self.watching_self();
-        if self.watching.take().is_some() && !own {
-            self.send(Command::StopWatching);
+    pub(super) fn stop_watching(&mut self, client: u16) {
+        let own = self.snapshot.as_ref().map(|s| s.own_client_id) == Some(client);
+        let before = self.watching.len();
+        self.watching.retain(|w| w.client != client);
+        if self.watching.len() != before && !own {
+            self.send(Command::StopWatching { client });
+        }
+        if self.watching.is_empty() {
+            self.stream_focus = false;
         }
     }
 
     pub(super) fn on_stream_state(&mut self, update: StreamState) {
         let t = self.t;
-        let Some(watching) = self.watching.as_mut().filter(|w| w.client == update.client) else {
+        let Some(watching) = self.watched_mut(update.client) else {
             return;
         };
+        watching.slot = Some(update.slot.min(MAX_WATCH - 1));
         match update.state.as_str() {
             "connecting" => watching.state = WatchState::Connecting,
             "playing" => watching.state = WatchState::Playing,
             "ended" => {
-                self.watching = None;
+                self.watching.retain(|w| w.client != update.client);
+                if self.watching.is_empty() {
+                    self.stream_focus = false;
+                }
                 self.chat_notice = Some(t.stream_ended);
             }
             "failed" => {
@@ -144,53 +184,67 @@ impl App {
         }
     }
 
-    /// Closes the view when the watched person left our channel; the bridge
-    /// ends the stream on its own side.
+    /// Closes the views of people who left our channel; the bridge ends their
+    /// streams on its own side.
     pub(super) fn check_watched(&mut self) {
-        let Some(client) = self.watching.as_ref().map(|w| w.client) else {
+        if self.watching.is_empty() {
             return;
+        }
+        let present = |client: u16| {
+            self.snapshot.as_ref().is_some_and(|snapshot| {
+                let own = snapshot
+                    .clients
+                    .iter()
+                    .find(|c| c.is_self)
+                    .map(|c| c.channel_id);
+                snapshot
+                    .clients
+                    .iter()
+                    .any(|c| c.id == client && Some(c.channel_id) == own)
+            })
         };
-        let present = self.snapshot.as_ref().is_some_and(|snapshot| {
-            let own = snapshot
-                .clients
-                .iter()
-                .find(|c| c.is_self)
-                .map(|c| c.channel_id);
-            snapshot
-                .clients
-                .iter()
-                .any(|c| c.id == client && Some(c.channel_id) == own)
-        });
-        if !present {
-            self.stop_watching();
+        let gone: Vec<u16> = self
+            .watching
+            .iter()
+            .map(|w| w.client)
+            .filter(|&client| !present(client))
+            .collect();
+        for client in gone {
+            self.stop_watching(client);
         }
     }
 
-    /// The stream above a strip of small participant cards; focus hides the
-    /// strip and gives its room to the stage.
+    /// The streams above a strip of small participant tiles; focus hides the
+    /// strip and gives its room to the streams.
     pub(super) fn watching_area(
         &mut self,
         ui: &mut egui::Ui,
         participants: &[&ClientInfo],
         room: f32,
     ) {
-        let focus = self.watching.as_ref().is_some_and(|w| w.focus);
+        let focus = self.stream_focus;
+        // The heights below add up to `room` exactly.
+        ui.spacing_mut().item_spacing.y = 0.0;
         let width = ui.available_width();
         let (stage, _) =
             ui.allocate_exact_size(vec2(width, stage_height(room, focus)), Sense::hover());
-        if self.watching.as_ref().is_some_and(|w| w.popped) {
-            self.popped_placeholder(ui, stage);
-        } else {
-            self.stream_stage(ui, stage);
+        // Collected first: a view can close itself while being drawn.
+        let views: Vec<(u16, bool)> = self.watching.iter().map(|w| (w.client, w.popped)).collect();
+        for ((client, popped), area) in views.iter().zip(tiles(stage, views.len())) {
+            if *popped {
+                self.popped_placeholder(ui, area, *client);
+            } else {
+                self.stream_stage(ui, area, *client);
+            }
         }
         if !focus {
             ui.add_space(STRIP_GAP);
-            self.participants_content(ui, participants, STRIP_HEIGHT, None);
+            self.participant_strip(ui, participants, STRIP_HEIGHT);
         }
     }
 
     /// Where the stream was, while it is in its own window.
-    fn popped_placeholder(&mut self, ui: &mut egui::Ui, stage: Rect) {
+    fn popped_placeholder(&mut self, ui: &mut egui::Ui, stage: Rect, client: u16) {
         let t = self.t;
         let painter = ui.painter();
         painter.rect_filled(stage, CornerRadius::same(8), theme::SURFACE);
@@ -215,7 +269,11 @@ impl App {
             theme::TEXT_2,
         );
         let button = Rect::from_center_size(stage.center() + vec2(0.0, 40.0), vec2(170.0, 40.0));
-        let mut child = ui.new_child(UiBuilder::new().max_rect(button));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(button)
+                .id_salt(("stream-popped", client)),
+        );
         if theme::button(
             &mut child,
             t.stream_pop_in,
@@ -225,91 +283,124 @@ impl App {
         )
         .clicked()
         {
-            if let Some(watching) = self.watching.as_mut() {
+            if let Some(watching) = self.watched_mut(client) {
                 watching.popped = false;
             }
         }
     }
 
-    /// The stream in a window of its own, while it is popped out. Closing that
-    /// window brings the stream back into the main one.
+    /// Each popped-out stream in a window of its own. Closing that window
+    /// brings the stream back into the main one.
     pub(super) fn stream_popout(&mut self, ctx: &egui::Context) {
-        if !self.watching.as_ref().is_some_and(|w| w.popped) {
-            return;
-        }
-        let title = self
+        let popped: Vec<u16> = self
             .watching
-            .as_ref()
-            .and_then(|w| {
-                let snapshot = self.snapshot.as_ref()?;
-                snapshot.clients.iter().find(|c| c.id == w.client)
-            })
-            .map(|c| format!("{} · Mirage", c.name))
-            .unwrap_or_else(|| "Mirage".to_string());
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("mirage-stream-window"),
-            egui::ViewportBuilder::default()
-                .with_title(title)
-                .with_inner_size([1280.0, 760.0])
-                .with_min_inner_size([480.0, 300.0]),
-            |ctx, _class| {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::NONE.fill(Color32::from_rgb(8, 9, 11)))
-                    .show(ctx, |ui| {
-                        let stage = ui.max_rect();
-                        self.stream_stage(ui, stage);
-                    });
-                let closed = ctx.input(|i| i.viewport().close_requested());
-                if let Some(watching) = self.watching.as_mut() {
-                    if closed {
-                        watching.popped = false;
-                        watching.fullscreen = false;
-                    } else if watching.fullscreen != watching.popped_fullscreen {
-                        watching.popped_fullscreen = watching.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                            watching.fullscreen,
-                        ));
+            .iter()
+            .filter(|w| w.popped)
+            .map(|w| w.client)
+            .collect();
+        for client in popped {
+            let title = self
+                .client_name(client)
+                .map(|name| format!("{name} · Mirage"))
+                .unwrap_or_else(|| "Mirage".to_string());
+            ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of(("mirage-stream-window", client)),
+                egui::ViewportBuilder::default()
+                    .with_title(title)
+                    .with_inner_size([1280.0, 760.0])
+                    .with_min_inner_size([480.0, 300.0]),
+                |ctx, _class| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE.fill(Color32::from_rgb(8, 9, 11)))
+                        .show(ctx, |ui| {
+                            let stage = ui.max_rect();
+                            self.stream_stage(ui, stage, client);
+                        });
+                    let closed = ctx.input(|i| i.viewport().close_requested());
+                    if let Some(watching) = self.watched_mut(client) {
+                        if closed {
+                            watching.popped = false;
+                            watching.fullscreen = false;
+                        } else if watching.fullscreen != watching.popped_fullscreen {
+                            watching.popped_fullscreen = watching.fullscreen;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                watching.fullscreen,
+                            ));
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+        }
     }
 
-    /// Puts the window in or out of fullscreen to match the stream view.
+    /// The stream that fills the main window, if one does.
+    pub(super) fn fullscreen_stream(&self) -> Option<u16> {
+        self.watching
+            .iter()
+            .find(|w| w.fullscreen && !w.popped)
+            .map(|w| w.client)
+    }
+
+    /// Puts the window in or out of fullscreen to match the stream views.
     pub(super) fn sync_stream_fullscreen(&mut self, ctx: &egui::Context) {
-        let wanted = self
-            .watching
-            .as_ref()
-            .is_some_and(|w| w.fullscreen && !w.popped);
+        let wanted = self.fullscreen_stream().is_some();
         if wanted != self.window_fullscreen {
             self.window_fullscreen = wanted;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(wanted));
         }
     }
 
-    pub(super) fn stream_stage(&mut self, ui: &mut egui::Ui, stage: Rect) {
-        let t = self.t;
-        let name = self
-            .watching
-            .as_ref()
-            .and_then(|w| {
-                let snapshot = self.snapshot.as_ref()?;
-                snapshot.clients.iter().find(|c| c.id == w.client)
-            })
+    fn client_name(&self, client: u16) -> Option<String> {
+        self.snapshot
+            .as_ref()?
+            .clients
+            .iter()
+            .find(|c| c.id == client)
             .map(|c| c.name.clone())
-            .unwrap_or_default();
-        let own = self.watching_self();
+    }
+
+    fn toggle_fullscreen(&mut self, client: u16) {
+        let Some(on) = self
+            .watching
+            .iter()
+            .find(|w| w.client == client)
+            .map(|w| !w.fullscreen)
+        else {
+            return;
+        };
+        if on {
+            self.stream_focus = false;
+        }
+        for watching in &mut self.watching {
+            if watching.client == client {
+                watching.fullscreen = on;
+            } else if !watching.popped {
+                watching.fullscreen = false;
+            }
+        }
+    }
+
+    pub(super) fn stream_stage(&mut self, ui: &mut egui::Ui, stage: Rect, client: u16) {
+        let t = self.t;
+        let name = self.client_name(client).unwrap_or_default();
+        let own = self.snapshot.as_ref().map(|s| s.own_client_id) == Some(client);
         let own_picture = if own {
-            self.stream_previews.own_share(ui.ctx(), self.share_source)
+            let pixels = stage.size() * ui.ctx().pixels_per_point();
+            self.stream_previews
+                .own_share(ui.ctx(), self.share_source, pixels)
         } else {
             None
         };
-        let Some(watching) = self.watching.as_mut() else {
+        let focused = self.stream_focus;
+        let Some(watching) = self.watched_mut(client) else {
             return;
         };
         if own {
             watching.texture = own_picture;
-        } else if let Some((sequence, frame)) = frames().take_latest(watching.seen) {
+        } else if let Some((sequence, frame)) = watching
+            .slot
+            .and_then(|slot| frames(slot).take_latest(watching.seen))
+        {
             watching.seen = sequence;
             // Decoded video is opaque, so premultiplied is the same picture
             // without the per-pixel unmultiply.
@@ -343,11 +434,23 @@ impl App {
         let stage = picture.unwrap_or(stage);
         let fullscreen = watching.fullscreen;
         let popped = watching.popped;
-        let controls_width = if focus_control_visible(popped, fullscreen) {
-            260.0
-        } else {
-            216.0
-        };
+        let state = watching.state;
+        let texture = watching.texture.clone();
+        // Only a stream that plays through us has a volume.
+        let sink = watching.slot.filter(|_| !own).map(stream_audio);
+        let focus_control = focus_control_visible(popped, fullscreen);
+        let mut controls_width = 8.0 + 36.0;
+        if focus_control {
+            controls_width += 44.0;
+        }
+        if sink.is_some() {
+            controls_width += 44.0;
+        }
+        // Two streams side by side can be narrow: the slider goes first.
+        let slider = sink.is_some() && stage.width() >= controls_width + 112.0 + 16.0;
+        if slider {
+            controls_width += 112.0;
+        }
         let bar = Rect::from_min_size(
             stage.right_bottom() - vec2(8.0 + controls_width, 8.0 + 40.0),
             vec2(controls_width, 40.0),
@@ -356,7 +459,7 @@ impl App {
         if picture.is_none() {
             painter.rect_filled(stage, CornerRadius::same(8), Color32::from_rgb(8, 9, 11));
         }
-        match (watching.state, &watching.texture) {
+        match (state, &texture) {
             (WatchState::Failed(text), _) => {
                 painter.text(
                     stage.center() - vec2(0.0, 12.0),
@@ -403,15 +506,16 @@ impl App {
 
         // Double click toggles fullscreen; Esc leaves it. Registered before the
         // buttons so they win where they overlap.
-        let stage_response = ui.interact(stage, ui.scope_id().with("stream-stage"), Sense::click());
+        let stage_id = ui.scope_id().with(("stream-stage", client));
+        let stage_response = ui.interact(stage, stage_id, Sense::click());
         let mut toggle_fullscreen = stage_response.double_clicked();
-        if watching.fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if fullscreen && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             toggle_fullscreen = true;
         }
         // Like a video player: the overlay shows while the pointer moves over the
         // stage (or something is pressed) and fades out after a short idle.
         const IDLE_HIDE: f64 = 2.5;
-        let idle_id = ui.scope_id().with("stream-idle");
+        let idle_id = ui.scope_id().with(("stream-idle", client));
         let now = ui.input(|i| i.time);
         let over = ui.rect_contains_pointer(stage) || ui.rect_contains_pointer(bar);
         if over && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down()) {
@@ -430,10 +534,7 @@ impl App {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
             if toggle_fullscreen {
-                watching.fullscreen = !watching.fullscreen;
-                if watching.fullscreen {
-                    watching.focus = false;
-                }
+                self.toggle_fullscreen(client);
             }
             return;
         }
@@ -442,11 +543,16 @@ impl App {
 
         // Who is live, top-left.
         let badge = live_badge(&painter, stage.left_top() + vec2(12.0, 12.0), t.live_badge);
-        painter.text(
-            pos2(badge.right() + 8.0, badge.center().y),
-            Align2::LEFT_CENTER,
+        let title = theme::fit_text(
+            &painter,
             &name,
             FontId::new(13.0, theme::semibold()),
+            Color32::WHITE,
+            stage.right() - badge.right() - 104.0,
+        );
+        painter.galley(
+            pos2(badge.right() + 8.0, badge.center().y - title.size().y / 2.0),
+            title,
             Color32::WHITE,
         );
 
@@ -459,13 +565,14 @@ impl App {
             Stroke::NONE,
             egui::StrokeKind::Inside,
         );
-        let mut tools = ui.new_child(UiBuilder::new().max_rect(close));
+        let mut tools = ui.new_child(
+            UiBuilder::new()
+                .max_rect(close)
+                .id_salt(("stream-close", client)),
+        );
         tools.multiply_opacity(opacity);
-        if theme::glyph_button(&mut tools, icon::X, t.stop_watching, 36.0, 0.0)
-            .on_hover_text(t.stop_watching)
-            .clicked()
-        {
-            self.stop_watching();
+        if theme::glyph_button(&mut tools, icon::X, t.stop_watching, 36.0, 0.0).clicked() {
+            self.stop_watching(client);
             return;
         }
         let pop = close.translate(vec2(-44.0, 0.0));
@@ -481,22 +588,23 @@ impl App {
         } else {
             t.stream_pop_out
         };
-        let mut pop_ui = ui.new_child(UiBuilder::new().max_rect(pop));
+        let mut pop_ui = ui.new_child(
+            UiBuilder::new()
+                .max_rect(pop)
+                .id_salt(("stream-pop", client)),
+        );
         pop_ui.multiply_opacity(opacity);
-        if theme::glyph_button(&mut pop_ui, icon::ARROW_SQUARE_OUT, pop_label, 36.0, 0.0)
-            .on_hover_text(pop_label)
-            .clicked()
+        if theme::glyph_button(&mut pop_ui, icon::ARROW_SQUARE_OUT, pop_label, 36.0, 0.0).clicked()
         {
-            if let Some(watching) = self.watching.as_mut() {
+            if let Some(watching) = self.watched_mut(client) {
                 watching.popped = !watching.popped;
                 watching.fullscreen = false;
-                watching.focus = false;
             }
+            self.stream_focus = false;
             return;
         }
 
         // Volume, mute, focus and fullscreen, bottom-right.
-        let sink = stream_audio();
         painter.rect(
             bar,
             CornerRadius::same(8),
@@ -507,49 +615,51 @@ impl App {
         let mut controls = ui.new_child(
             UiBuilder::new()
                 .max_rect(bar.shrink2(vec2(4.0, 2.0)))
+                .id_salt(("stream-controls", client))
                 .layout(Layout::left_to_right(Align::Center)),
         );
         controls.multiply_opacity(opacity);
-        let (muted, mut volume) = (sink.muted(), sink.volume());
-        let glyph = if muted || volume <= 0.0 {
-            icon::SPEAKER_SLASH
-        } else if volume < 0.5 {
-            icon::SPEAKER_LOW
-        } else {
-            icon::SPEAKER
-        };
-        let label = if muted {
-            t.stream_unmute
-        } else {
-            t.stream_mute
-        };
-        if theme::glyph_button(&mut controls, glyph, label, 36.0, 0.0)
-            .on_hover_text(label)
-            .clicked()
-        {
-            sink.set_muted(!muted);
+        if let Some(sink) = sink {
+            let (muted, mut volume) = (sink.muted(), sink.volume());
+            let glyph = if muted || volume <= 0.0 {
+                icon::SPEAKER_SLASH
+            } else if volume < 0.5 {
+                icon::SPEAKER_LOW
+            } else {
+                icon::SPEAKER
+            };
+            let label = if muted {
+                t.stream_unmute
+            } else {
+                t.stream_mute
+            };
+            if theme::glyph_button(&mut controls, glyph, label, 36.0, 0.0).clicked() {
+                sink.set_muted(!muted);
+            }
+            if slider {
+                controls.allocate_ui(vec2(104.0, 36.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        if volume_slider(ui, &mut volume, MAX_STREAM_VOLUME) {
+                            sink.set_volume(volume);
+                            sink.set_muted(false);
+                        }
+                    })
+                    .response
+                    .on_hover_text(t.stream_volume);
+                });
+            }
         }
-        controls.allocate_ui(vec2(104.0, 36.0), |ui| {
-            ui.centered_and_justified(|ui| {
-                if volume_slider(ui, &mut volume, MAX_STREAM_VOLUME) {
-                    sink.set_volume(volume);
-                    sink.set_muted(false);
-                }
-            })
-            .response
-            .on_hover_text(t.stream_volume);
-        });
-        if focus_control_visible(popped, fullscreen) {
-            let label = if watching.focus {
+        if focus_control {
+            let label = if focused {
                 t.stream_focus_exit
             } else {
                 t.stream_focus_enter
             };
-            if focus_button(&mut controls, watching.focus, label)
+            if focus_button(&mut controls, focused, label)
                 .on_hover_text(label)
                 .clicked()
             {
-                watching.focus = !watching.focus;
+                self.stream_focus = !focused;
                 ui.ctx().request_repaint();
             }
         }
@@ -565,12 +675,7 @@ impl App {
             toggle_fullscreen = true;
         }
         if toggle_fullscreen {
-            if let Some(watching) = self.watching.as_mut() {
-                watching.fullscreen = !watching.fullscreen;
-                if watching.fullscreen {
-                    watching.focus = false;
-                }
-            }
+            self.toggle_fullscreen(client);
         }
     }
 }
@@ -667,6 +772,19 @@ mod tests {
             );
         }
         assert_eq!(stage_height(80.0, true), 204.0);
+    }
+
+    #[test]
+    fn two_streams_go_wherever_their_pictures_are_bigger() {
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 600.0));
+        let side = tiles(wide, 2);
+        assert_eq!(side[0].size(), vec2(794.0, 600.0));
+        assert_eq!(side[1].min, pos2(806.0, 0.0));
+        let tall = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 900.0));
+        let stacked = tiles(tall, 2);
+        assert_eq!(stacked[0].size(), vec2(600.0, 444.0));
+        assert_eq!(stacked[1].min, pos2(0.0, 456.0));
+        assert_eq!(tiles(wide, 1), vec![wide]);
     }
 
     #[test]

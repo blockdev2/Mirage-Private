@@ -1014,17 +1014,43 @@ impl App {
                 theme::TEXT_3,
             );
         }
-        if response.clicked() {
-            let on_caret = response
-                .interact_pointer_pos()
-                .is_some_and(|pos| pos.x < rect.left() + 26.0 + indent);
-            if on_caret && expandable {
-                if let Some(channels) = self.cached_open_channels.get_mut(&saved.address) {
-                    channels.insert(channel.id, !open);
+        let mut enter = false;
+        let mut history = false;
+        let hint = self
+            .connect_blocker()
+            .unwrap_or(self.t.channel_double_click);
+        let response = response.on_hover_text(hint);
+        egui::Popup::context_menu(&response).show(|ui| {
+            enter |= ui
+                .add_enabled(
+                    self.can_connect(),
+                    egui::Button::new(self.t.channel_connect),
+                )
+                .clicked();
+            history |= ui.button(self.t.channel_history).clicked();
+        });
+        let clicked = super::row_click(&response);
+        if clicked == Some(super::RowClick::Fold) && expandable {
+            self.cached_open_channels
+                .entry(saved.address.clone())
+                .or_default()
+                .insert(channel.id, !open);
+        }
+        if enter || clicked == Some(super::RowClick::Enter) {
+            self.cached_open_channels
+                .entry(saved.address.clone())
+                .or_default()
+                .insert(channel.id, true);
+            if self.can_connect() {
+                self.select_server(&saved.address);
+                self.start_connect(&saved.address);
+                if self.pending.is_some() {
+                    self.join_on_connect = Some(channel.id);
                 }
-            } else {
-                self.open_cached_chat(saved, channel);
             }
+        }
+        if history {
+            self.open_cached_chat(saved, channel);
         }
         if !open {
             return;
@@ -1497,6 +1523,7 @@ impl App {
                     }
                     self.reconnect = None;
                     self.rejoin = None;
+                    self.join_on_connect = None;
                     self.session_password = None;
                 }
             });
@@ -1899,6 +1926,7 @@ impl App {
             self.reconnect = None;
             self.rejoin = None;
         }
+        self.join_on_connect = None;
         self.pending = Some(PendingConnect {
             address: address.clone(),
             profile_id: self.store.active_profile_id(),

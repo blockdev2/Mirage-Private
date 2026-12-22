@@ -176,6 +176,11 @@ pub enum BridgeEvent {
     State {
         snapshot: Snapshot,
     },
+    /// The mute switches as they really are, after the server refused a change.
+    Switches {
+        input: bool,
+        output: bool,
+    },
     Log(LogLine),
     /// Boxed: it is by far the largest event and the queue holds many.
     Audio(Box<AudioEvent>),
@@ -232,6 +237,9 @@ pub struct ShareState {
 #[derive(Debug, Clone, Deserialize)]
 pub struct StreamState {
     pub client: u16,
+    /// Which of the watched pictures carries this stream.
+    #[serde(default)]
+    pub slot: usize,
     pub state: String,
     #[serde(default)]
     pub reason: Option<String>,
@@ -337,7 +345,9 @@ pub enum Command {
     WatchStream {
         client: u16,
     },
-    StopWatching,
+    StopWatching {
+        client: u16,
+    },
     /// Share a monitor (zero-based index) or one window (its handle) as our
     /// own screen stream.
     /// Changes a running share's quality without restarting it.
@@ -494,8 +504,8 @@ mod tests {
             serde_json::json!({"op": "watch_stream", "client": 302})
         );
         assert_eq!(
-            serde_json::to_value(Command::StopWatching).unwrap(),
-            serde_json::json!({"op": "stop_watching"})
+            serde_json::to_value(Command::StopWatching { client: 302 }).unwrap(),
+            serde_json::json!({"op": "stop_watching", "client": 302})
         );
     }
 

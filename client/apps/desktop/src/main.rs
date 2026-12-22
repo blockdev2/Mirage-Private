@@ -21,8 +21,12 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     // First of all: when the installer or the updater starts this program it
-    // runs its hook here and may end the process.
-    velopack::VelopackApp::build().run();
+    // runs its hook here and may end the process. It also installs a downloaded
+    // update on start-up, which closes every running window: not while one is
+    // open, or clicking the shortcut would cut a call in the tray short.
+    velopack::VelopackApp::build()
+        .set_auto_apply_on_startup(!instance::another_running())
+        .run();
     let new_instance = std::env::args().any(|arg| arg == instance::NEW_INSTANCE_FLAG);
     let instance = match instance::acquire(new_instance) {
         instance::Outcome::Run(instance) => instance,

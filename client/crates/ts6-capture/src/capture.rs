@@ -1,21 +1,24 @@
-//! Monitor capture with Windows Graphics Capture, feeding the GPU encoder.
+//! Screen and window capture feeding the GPU encoder.
 //!
-//! Everything runs inside the capture callback, on the capture thread: copy,
-//! scale and convert on the GPU, encode, and push the units into a bounded
-//! channel. The callback never blocks on the consumer; when the channel is
-//! full the unit is dropped and the next one is forced to be a keyframe so a
-//! viewer recovers by itself.
+//! Where Windows lets the capture border be hidden, Windows Graphics Capture
+//! calls us on its own thread; elsewhere `desktop` is read by a thread of
+//! ours. Either way everything runs on that one thread: copy, scale and
+//! convert on the GPU, encode, and push the units into a bounded channel. It
+//! never blocks on the consumer; when the channel is full the unit is dropped
+//! and the next one is forced to be a keyframe so a viewer recovers by itself.
 //!
-//! Windows Graphics Capture delivers a frame only when the screen changes, so
-//! a perfectly still screen produces no new units until something moves.
+//! A frame is delivered when the picture changes, so a perfectly still screen
+//! produces few or no new units until something moves.
 
 use crate::config::{fit_size, CaptureConfig, CaptureSource, EncodedUnit};
 use crate::convert::Converter;
+use crate::desktop;
 use crate::encoder::{ContextProtection, H264Encoder, MfRuntime};
 use anyhow::{anyhow, Context as _, Result};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
@@ -82,7 +85,8 @@ struct Pipeline {
     _protection: ContextProtection,
 }
 
-struct Handler {
+/// From a captured texture to encoded units: what both capture methods share.
+struct Feed {
     flags: Flags,
     // Field order is drop order: encoder resources go before Media Foundation.
     pipeline: Option<Confined<Pipeline>>,
@@ -91,8 +95,20 @@ struct Handler {
     last: Option<Instant>,
 }
 
-impl Handler {
-    fn frame(&mut self, frame: &mut Frame) -> Result<()> {
+impl Feed {
+    fn new(flags: Flags) -> Result<Self> {
+        Ok(Self {
+            flags,
+            pipeline: None,
+            _runtime: MfRuntime::start()?,
+            started: Instant::now(),
+            last: None,
+        })
+    }
+
+    /// Takes a new quality if one was asked for, and says whether the next
+    /// frame's turn has come.
+    fn due(&mut self) -> bool {
         let next = self
             .flags
             .next
@@ -105,19 +121,27 @@ impl Handler {
             self.flags.config = next;
             self.pipeline = None;
         }
+        frame_due(self.last, Instant::now(), self.flags.config.fps)
+    }
+
+    /// The picture is wanted even if nothing on it changed.
+    fn wants_picture(&self) -> bool {
+        self.pipeline.is_none() || self.flags.keyframe.load(Ordering::Acquire)
+    }
+
+    fn push(
+        &mut self,
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        source: (u32, u32),
+    ) -> Result<()> {
         let config = self.flags.config;
         let now = Instant::now();
-        if !frame_due(self.last, now, config.fps) {
-            return Ok(());
-        }
-        let desc = *frame.desc();
-        let source = (desc.Width, desc.Height);
         if self.pipeline.as_ref().is_none_or(|p| p.0.source != source) {
             // First frame, or the monitor changed size: build everything anew.
             self.pipeline = None;
             let target = fit_size(source, (config.max_width, config.max_height));
-            let device = frame.device();
-            let context = frame.device_context();
             let protection = ContextProtection::enable(context)?;
             let converter = Converter::new(device, context, source, target, config.fps)?;
             let encoder = H264Encoder::new(device, target, config.fps, config.bitrate_kbps)?;
@@ -141,7 +165,7 @@ impl Handler {
             cap => cap.min(config.bitrate_kbps),
         });
         let time = i64::try_from(self.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
-        let nv12 = pipeline.converter.convert(frame.as_raw_texture())?;
+        let nv12 = pipeline.converter.convert(texture)?;
         let units = pipeline.encoder.encode(nv12, time)?;
         // Pace by capture start, so encoding time does not extend the interval.
         self.last = Some(frame_slot(self.last, now, config.fps));
@@ -161,18 +185,30 @@ impl Handler {
     }
 }
 
+/// The Windows Graphics Capture callback.
+struct Handler(Feed);
+
+impl Handler {
+    fn frame(&mut self, frame: &mut Frame) -> Result<()> {
+        if !self.0.due() {
+            return Ok(());
+        }
+        let desc = *frame.desc();
+        self.0.push(
+            frame.device(),
+            frame.device_context(),
+            frame.as_raw_texture(),
+            (desc.Width, desc.Height),
+        )
+    }
+}
+
 impl GraphicsCaptureApiHandler for Handler {
     type Flags = Flags;
     type Error = anyhow::Error;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self> {
-        Ok(Self {
-            flags: ctx.flags,
-            pipeline: None,
-            _runtime: MfRuntime::start()?,
-            started: Instant::now(),
-            last: None,
-        })
+        Ok(Self(Feed::new(ctx.flags)?))
     }
 
     fn on_frame_arrived(
@@ -180,12 +216,17 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<()> {
-        if self.flags.stop.load(Ordering::Acquire) {
+        if self.0.flags.stop.load(Ordering::Acquire) {
             control.stop();
             return Ok(());
         }
         if let Err(error) = self.frame(frame) {
-            let mut failure = self.flags.failure.lock().unwrap_or_else(|e| e.into_inner());
+            let mut failure = self
+                .0
+                .flags
+                .failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             *failure = Some(format!("{error:#}"));
             control.stop();
         }
@@ -211,26 +252,15 @@ fn frame_slot(last: Option<Instant>, now: Instant, fps: u32) -> Instant {
     }
 }
 
-fn border_settings(show: bool, can_hide: bool) -> DrawBorderSettings {
-    if !show && can_hide {
-        DrawBorderSettings::WithoutBorder
-    } else {
-        DrawBorderSettings::Default
-    }
-}
-
+/// Windows Graphics Capture, with no border.
 fn launch<T>(item: T, flags: Flags) -> Result<CaptureControl<Handler, anyhow::Error>>
 where
     T: TryInto<windows_capture::settings::GraphicsCaptureItemType> + Send + 'static,
 {
-    // Some Windows versions support capture but cannot change the privacy
-    // border. Use the system default on those versions for the selected source.
-    let can_hide =
-        !flags.config.border && GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
     let settings = Settings::new(
         item,
         CursorCaptureSettings::WithCursor,
-        border_settings(flags.config.border, can_hide),
+        border_settings(GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false)),
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
@@ -241,9 +271,113 @@ where
         .map_err(|error| anyhow!("cannot start the capture: {error}"))
 }
 
+fn border_settings(can_hide: bool) -> DrawBorderSettings {
+    if can_hide {
+        DrawBorderSettings::WithoutBorder
+    } else {
+        DrawBorderSettings::Default
+    }
+}
+
+fn launch_wgc(
+    source: CaptureSource,
+    flags: Flags,
+) -> Result<CaptureControl<Handler, anyhow::Error>> {
+    match source {
+        CaptureSource::Monitor(index) => {
+            let monitor = match index {
+                Some(index) => Monitor::from_index(index + 1),
+                None => Monitor::primary(),
+            }
+            .map_err(|error| anyhow!("cannot open the monitor: {error}"))?;
+            launch(monitor, flags)
+        }
+        CaptureSource::Window(handle) => {
+            let window = Window::from_raw_hwnd(handle as isize as *mut std::ffi::c_void);
+            if !window.is_valid() {
+                return Err(anyhow!("that window cannot be captured (closed or hidden)"));
+            }
+            launch(window, flags)
+        }
+    }
+}
+
+/// Reads `source` on the calling thread until told to stop.
+fn pump(source: &mut dyn desktop::Grab, feed: &mut Feed) -> Result<()> {
+    while !feed.flags.stop.load(Ordering::Acquire) {
+        if !feed.due() {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let started = Instant::now();
+        match source.grab(feed.wants_picture())? {
+            Some((texture, size)) => {
+                feed.push(source.device(), source.context(), &texture, size)?;
+            }
+            // Nothing changed: the grab already waited a little, or did not.
+            None if started.elapsed() < Duration::from_millis(2) => {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Starts the capture that draws no border, on a thread of its own. An error
+/// means this source cannot be read that way here.
+/// The outer error is a thread that could not run at all; the inner one a
+/// source this path cannot read, which hands `flags` back for the other path.
+fn launch_desktop(
+    source: CaptureSource,
+    flags: Flags,
+) -> Result<std::result::Result<JoinHandle<()>, (Flags, String)>> {
+    let (ready, opened) = sync_channel::<Result<(), (Flags, String)>>(1);
+    let thread = std::thread::Builder::new()
+        .name("ts6-capture".into())
+        .spawn(move || {
+            // The device and its objects are made and used on this thread only.
+            let mut grabber = match desktop::open(source) {
+                Ok(grabber) => grabber,
+                Err(error) => {
+                    let _ = ready.send(Err((flags, format!("{error:#}"))));
+                    return;
+                }
+            };
+            let failure = Arc::clone(&flags.failure);
+            let fail = |error: anyhow::Error| {
+                *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{error:#}"));
+            };
+            let mut feed = match Feed::new(flags) {
+                Ok(feed) => feed,
+                Err(error) => {
+                    fail(error);
+                    let _ = ready.send(Ok(()));
+                    return;
+                }
+            };
+            let _ = ready.send(Ok(()));
+            if let Err(error) = pump(grabber.as_mut(), &mut feed) {
+                fail(error);
+            }
+        });
+    let thread = thread.context("start the capture thread")?;
+    let result = opened
+        .recv()
+        .context("the capture thread ended before it began")?;
+    Ok(result.map(|()| thread))
+}
+
+enum Running {
+    Graphics(CaptureControl<Handler, anyhow::Error>),
+    Desktop(JoinHandle<()>),
+}
+
 /// A running capture. Dropping it stops the capture.
 pub struct ScreenCapture {
-    control: Option<CaptureControl<Handler, anyhow::Error>>,
+    control: Option<Running>,
+    /// Why the borderless method was not used, when it was wanted.
+    fallback: Option<String>,
     config: CaptureConfig,
     next: Arc<Mutex<Option<CaptureConfig>>>,
     units: Receiver<EncodedUnit>,
@@ -274,25 +408,23 @@ impl ScreenCapture {
             stop: Arc::clone(&stop),
             failure: Arc::clone(&failure),
         };
-        let control = match config.source {
-            CaptureSource::Monitor(index) => {
-                let monitor = match index {
-                    Some(index) => Monitor::from_index(index + 1),
-                    None => Monitor::primary(),
+        let can_hide = GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false);
+        let mut fallback = None;
+        let control = if can_hide {
+            Running::Graphics(launch_wgc(config.source, flags)?)
+        } else {
+            match launch_desktop(config.source, flags)? {
+                Ok(thread) => Running::Desktop(thread),
+                // A picture with a border beats no picture.
+                Err((flags, reason)) => {
+                    fallback = Some(reason);
+                    Running::Graphics(launch_wgc(config.source, flags)?)
                 }
-                .map_err(|error| anyhow!("cannot open the monitor: {error}"))?;
-                launch(monitor, flags)?
-            }
-            CaptureSource::Window(handle) => {
-                let window = Window::from_raw_hwnd(handle as isize as *mut std::ffi::c_void);
-                if !window.is_valid() {
-                    return Err(anyhow!("that window cannot be captured (closed or hidden)"));
-                }
-                launch(window, flags)?
             }
         };
         Ok(Self {
             control: Some(control),
+            fallback,
             config,
             next,
             units,
@@ -301,6 +433,19 @@ impl ScreenCapture {
             stop,
             failure,
         })
+    }
+
+    /// How the picture is being taken, for the log.
+    pub fn method(&self) -> &'static str {
+        match &self.control {
+            Some(Running::Desktop(_)) => "desktop (no border)",
+            _ => "graphics capture",
+        }
+    }
+
+    /// Why the method without a border could not be used, if it was wanted.
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback.as_deref()
     }
 
     /// Encoded units, oldest first. Use `recv_timeout`: a still screen is quiet.
@@ -335,7 +480,11 @@ impl ScreenCapture {
     }
 
     pub fn is_running(&self) -> bool {
-        self.control.as_ref().is_some_and(|c| !c.is_finished())
+        match &self.control {
+            Some(Running::Graphics(control)) => !control.is_finished(),
+            Some(Running::Desktop(thread)) => !thread.is_finished(),
+            None => false,
+        }
     }
 
     /// Stops the capture and waits for its thread.
@@ -345,11 +494,15 @@ impl ScreenCapture {
 
     fn shutdown(&mut self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
-        if let Some(control) = self.control.take() {
-            control
+        match self.control.take() {
+            Some(Running::Graphics(control)) => control
                 .stop()
                 .map_err(|error| anyhow!("capture did not stop cleanly: {error}"))
-                .context("stopping the screen capture")?;
+                .context("stopping the screen capture")?,
+            Some(Running::Desktop(thread)) => thread
+                .join()
+                .map_err(|_| anyhow!("the screen capture thread panicked"))?,
+            None => {}
         }
         Ok(())
     }
@@ -366,18 +519,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_uses_the_system_border_when_it_cannot_be_hidden() {
+    fn the_border_is_only_turned_off_where_windows_allows_it() {
         assert!(matches!(
-            border_settings(false, false),
+            border_settings(false),
             DrawBorderSettings::Default
         ));
         assert!(matches!(
-            border_settings(false, true),
+            border_settings(true),
             DrawBorderSettings::WithoutBorder
-        ));
-        assert!(matches!(
-            border_settings(true, true),
-            DrawBorderSettings::Default
         ));
     }
 

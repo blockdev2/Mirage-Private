@@ -102,6 +102,10 @@ pub struct AudioEngine {
     mic_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mic_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     mic_muted: bool,
+    /// The mute switches as asked for and as the server has them.
+    pub(crate) mute: crate::mute::MuteSync,
+    /// Microphone and sound switches as last applied, to tell which one moved.
+    switches: (bool, bool),
     tone_stop: Option<Arc<AtomicBool>>,
     tone_thread: Option<std::thread::JoinHandle<()>>,
     pub tone: bool,
@@ -133,6 +137,8 @@ impl AudioEngine {
             mic_tx,
             mic_rx,
             mic_muted: false,
+            mute: Default::default(),
+            switches: (false, false),
             tone_stop: None,
             tone_thread: None,
             tone: false,
@@ -319,6 +325,19 @@ impl AudioEngine {
         }
     }
 
+    /// The sound for a change of our own microphone and sound switches.
+    pub fn switch_cue(&mut self, input: bool, output: bool) -> Option<ts6_audio::cues::Cue> {
+        use ts6_audio::cues::Cue;
+        let (was_input, was_output) = std::mem::replace(&mut self.switches, (input, output));
+        match (was_input != input, was_output != output) {
+            (_, true) if output => Some(Cue::Deafened),
+            (_, true) => Some(Cue::Undeafened),
+            (true, false) if input => Some(Cue::Muted),
+            (true, false) => Some(Cue::Unmuted),
+            (false, false) => None,
+        }
+    }
+
     /// How loud one client plays for us (1.0 = unchanged).
     pub fn set_volume(&mut self, client: u16, volume: f32) {
         self.volumes.insert(client, volume);
@@ -361,6 +380,7 @@ impl AudioEngine {
         }
         self.speaking.clear();
         self.pending_cue = None;
+        self.switches = (false, false);
     }
 
     /// Snapshot of the counters for the UI, refreshed at most every 400 ms.
@@ -481,6 +501,17 @@ pub fn device_lists() -> crate::protocol::DeviceLists {
 #[cfg(test)]
 mod safety_tests {
     use super::*;
+
+    #[test]
+    fn our_own_switches_sound_once_per_change() {
+        use ts6_audio::cues::Cue;
+        let mut engine = AudioEngine::new();
+        assert_eq!(engine.switch_cue(false, false), None);
+        assert_eq!(engine.switch_cue(true, false), Some(Cue::Muted));
+        assert_eq!(engine.switch_cue(true, true), Some(Cue::Deafened));
+        assert_eq!(engine.switch_cue(true, false), Some(Cue::Undeafened));
+        assert_eq!(engine.switch_cue(false, false), Some(Cue::Unmuted));
+    }
 
     #[test]
     fn a_cue_before_playback_waits_for_it() {

@@ -1,8 +1,11 @@
 //! Stream watching signaling, as a pure state machine: TS6 stream notices,
 //! the UI's watch requests and the stream worker's reports go in; commands
-//! for the server, the worker and the UI come out. One stream at a time.
+//! for the server, the worker and the UI come out. A `StreamRegistry` follows
+//! one watch; `Watches` runs `MAX_WATCH` of them side by side.
 
-use crate::stream_media::{offer::MAX_OFFER_BYTES, FailReason, WorkerCommand, WorkerEvent};
+use crate::stream_media::{
+    offer::MAX_OFFER_BYTES, FailReason, WorkerCommand, WorkerEvent, MAX_WATCH,
+};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use ts6_core::streams::{ControlKind, StreamEvent};
@@ -68,6 +71,83 @@ pub struct StreamRegistry {
     watch: Option<Watch>,
 }
 
+/// Actions with the slot whose watch decided them.
+pub type Slotted = Vec<(usize, Action)>;
+
+fn slotted(slot: usize, actions: Vec<Action>) -> impl Iterator<Item = (usize, Action)> {
+    actions.into_iter().map(move |action| (slot, action))
+}
+
+/// The streams watched at once. Each slot is its own registry and viewer
+/// worker: every server notice goes to all of them, and each acts only on the
+/// stream it watches.
+#[derive(Default)]
+pub struct Watches {
+    slots: [StreamRegistry; MAX_WATCH],
+}
+
+impl Watches {
+    pub fn is_new_start(&self, event: &StreamEvent) -> bool {
+        // Every slot hears the same notices, so any of them knows.
+        self.slots[0].is_new_start(event)
+    }
+
+    pub fn on_event(&mut self, event: &StreamEvent, now: Instant) -> Slotted {
+        self.each(|registry| registry.on_event(event, now))
+    }
+
+    /// Watches `client` in the slot already on them, else a free one, else one
+    /// whose stream is hidden, else the last: a third stream replaces the second.
+    pub fn watch(&mut self, client: u16, now: Instant) -> Slotted {
+        let slots = &self.slots;
+        let slot = slots
+            .iter()
+            .position(|r| r.client() == Some(client))
+            .or_else(|| slots.iter().position(|r| r.client().is_none()))
+            .or_else(|| slots.iter().position(StreamRegistry::is_hidden))
+            .unwrap_or(MAX_WATCH - 1);
+        slotted(slot, self.slots[slot].watch(client, now)).collect()
+    }
+
+    /// "Stop watching" one stream, or every one when `client` is `None`.
+    pub fn hide(&mut self, client: Option<u16>) -> Slotted {
+        self.each(|registry| {
+            if client.is_none() || registry.client() == client {
+                registry.hide()
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    pub fn stop(&mut self) -> Slotted {
+        self.each(StreamRegistry::stop)
+    }
+
+    pub fn on_worker(&mut self, slot: usize, event: WorkerEvent) -> Slotted {
+        match self.slots.get_mut(slot) {
+            Some(registry) => slotted(slot, registry.on_worker(event)).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Slotted {
+        self.each(|registry| registry.tick(now))
+    }
+
+    pub fn reset(&mut self) {
+        self.slots.iter_mut().for_each(StreamRegistry::reset);
+    }
+
+    fn each(&mut self, mut act: impl FnMut(&mut StreamRegistry) -> Vec<Action>) -> Slotted {
+        self.slots
+            .iter_mut()
+            .enumerate()
+            .flat_map(|(slot, registry)| slotted(slot, act(registry)))
+            .collect()
+    }
+}
+
 fn join(stream: &str, client: u16, remove: bool) -> Action {
     Action::Send(
         "joinstreamrequest",
@@ -90,6 +170,15 @@ fn reason_code(reason: FailReason) -> &'static str {
 }
 
 impl StreamRegistry {
+    /// Who this registry watches, shown or hidden.
+    fn client(&self) -> Option<u16> {
+        self.watch.as_ref().map(|w| w.client)
+    }
+
+    fn is_hidden(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.hidden)
+    }
+
     pub fn is_new_start(&self, event: &StreamEvent) -> bool {
         let notice = &event.control;
         notice.kind == ControlKind::Started
@@ -632,6 +721,53 @@ mod tests {
         let actions = r.on_event(&event("notifystreaminfo streamid=s clid=302"), now);
         let join = sends(&actions, "joinstreamrequest");
         assert_eq!(arg(join[0], "id"), "s");
+    }
+
+    #[test]
+    fn two_streams_get_a_slot_each_and_a_third_replaces_the_second() {
+        let now = Instant::now();
+        let mut w = Watches::default();
+        for (id, clid) in [("s", 302), ("t", 303), ("u", 304)] {
+            w.on_event(
+                &event(&format!("notifystreamstarted id={id} clid={clid}")),
+                now,
+            );
+        }
+        let slots = |actions: &Slotted| actions.iter().map(|(s, _)| *s).collect::<Vec<_>>();
+        assert!(slots(&w.watch(302, now)).iter().all(|s| *s == 0));
+        assert!(slots(&w.watch(303, now)).iter().all(|s| *s == 1));
+        let third = w.watch(304, now);
+        assert!(slots(&third).iter().all(|s| *s == 1), "first one stays");
+        let third: Vec<Action> = third.into_iter().map(|(_, a)| a).collect();
+        assert_eq!(arg(sends(&third, "joinstreamrequest")[0], "clid"), "303");
+        // Only the slot watching that stream takes the server's answer.
+        let answered = w.on_event(
+            &event("notifyrespondjoinstreamrequest id=s clid=302 decision=1 offer=v=0"),
+            now,
+        );
+        assert_eq!(slots(&answered), vec![0]);
+    }
+
+    #[test]
+    fn a_hidden_slot_is_reused_before_a_shown_one() {
+        let now = Instant::now();
+        let mut w = Watches::default();
+        for (id, clid) in [("s", 302), ("t", 303), ("u", 304)] {
+            w.on_event(
+                &event(&format!("notifystreamstarted id={id} clid={clid}")),
+                now,
+            );
+        }
+        w.watch(302, now);
+        w.watch(303, now);
+        w.on_event(
+            &event("notifyrespondjoinstreamrequest id=s clid=302 decision=1 offer=v=0"),
+            now,
+        );
+        assert_eq!(w.hide(Some(302)).len(), 1, "kept connected, just hidden");
+        let third = w.watch(304, now);
+        assert!(third.iter().all(|(slot, _)| *slot == 0));
+        assert!(w.hide(Some(999)).is_empty(), "nobody we watch");
     }
 
     #[test]

@@ -101,6 +101,19 @@ fn slot_dir(root: &Path, n: u8) -> PathBuf {
     root.join("slots").join(n.to_string())
 }
 
+/// Whether any Mirage already holds a slot. Looked at before the updater may
+/// replace the program's files, which closes whatever is running from them.
+pub fn another_running() -> bool {
+    config_base().is_some_and(|(_, base)| busy_in(&base.join("Mirage")))
+}
+
+fn busy_in(root: &Path) -> bool {
+    std::iter::once(root.to_path_buf())
+        .chain((1..=MAX_EXTRA).map(|n| slot_dir(root, n)))
+        .filter(|dir| dir.join("instance.lock").exists())
+        .any(|dir| matches!(lock_in(&dir), Ok(None)))
+}
+
 fn acquire_in(root: &Path, new_instance: bool) -> Outcome {
     let slots = std::iter::once(Slot::Primary).chain((1..=MAX_EXTRA).map(Slot::Extra));
     let mut primary_busy = false;
@@ -278,6 +291,20 @@ mod tests {
     fn new_instance_with_nothing_running_is_the_primary() {
         let root = scratch();
         assert_eq!(slot_of(&acquire_in(&root, true)), Some(Slot::Primary));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_running_window_in_any_slot_is_noticed() {
+        let root = scratch();
+        assert!(!busy_in(&root));
+        let primary = acquire_in(&root, false);
+        let extra = acquire_in(&root, true);
+        assert!(busy_in(&root));
+        drop(primary);
+        assert!(busy_in(&root), "the extra window still counts");
+        drop(extra);
+        assert!(!busy_in(&root));
         let _ = fs::remove_dir_all(root);
     }
 

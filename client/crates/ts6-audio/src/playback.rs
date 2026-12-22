@@ -227,7 +227,9 @@ impl Renderer {
                 mixer.render_mono(RENDER_CHUNK)
             };
             self.monitor.mix_into(&mut mono);
-            crate::stream_audio::stream_audio().mix_into(&mut mono);
+            for sink in crate::stream_audio::stream_sinks() {
+                sink.mix_into(&mut mono);
+            }
             if let Ok(mut cues) = self.cues.try_lock() {
                 let n = mono.len().min(cues.len());
                 for (out, cue) in mono.iter_mut().zip(cues.drain(..n)) {
@@ -379,7 +381,15 @@ pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playba
             }
             tracing::info!(device = %device_for_thread, sample_rate, channels, ?sample_format, "playback started");
 
+            let mut ticks: u32 = 0;
             while !stop_thread.load(Ordering::Relaxed) {
+                // Shortly after the start, then every two seconds: the session
+                // shows up with the first buffer and moves with the device.
+                #[cfg(windows)]
+                if ticks % 40 == 4 {
+                    crate::session_name::name_own_sessions();
+                }
+                ticks = ticks.wrapping_add(1);
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             drop(stream);

@@ -187,6 +187,10 @@ const BASE_PERMISSIONS: &[&str] = &[
     "b_channel_modify_name",
     "b_channel_modify_topic",
     "b_channel_modify_password",
+    "b_virtualserver_modify_name",
+    "b_virtualserver_modify_welcomemessage",
+    "b_virtualserver_modify_maxclients",
+    "b_virtualserver_modify_password",
 ];
 
 /// The grant permission associated with `permission` (see the TeamSpeak
@@ -244,6 +248,10 @@ pub(super) enum Purpose {
     PersonGroups(u64),
     /// Say this, then read the person's groups again.
     MemberChanged(u64, &'static str),
+    /// The server's settings were saved: the form follows the server again.
+    ServerSaved,
+    /// A privilege key was redeemed: what we may do has changed.
+    KeyUsed,
     /// The channel groups, for a person's channel group dialog.
     ChannelGroupList,
 }
@@ -324,6 +332,7 @@ pub(super) enum AdminDialog {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Overview,
     Groups,
     ChannelGroups,
     ChannelPerms,
@@ -340,13 +349,114 @@ impl Tab {
             Tab::ChannelGroups => Some(Kind::Channel),
             Tab::ChannelPerms => Some(Kind::ChannelPerm),
             Tab::ClientPerms => Some(Kind::ClientPerm),
-            Tab::Bans | Tab::MyPermissions => None,
+            Tab::Overview | Tab::Bans | Tab::MyPermissions => None,
         }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Tab::Overview => icon::GLOBE,
+            Tab::Groups => icon::USER_PLUS,
+            Tab::ChannelGroups => icon::USER,
+            Tab::ChannelPerms => icon::SPEAKER,
+            Tab::ClientPerms => icon::EYE,
+            Tab::MyPermissions => icon::LOCK_SIMPLE,
+            Tab::Bans => icon::X,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Overview => "Visão geral",
+            Tab::Groups => "Grupos do servidor",
+            Tab::ChannelGroups => "Grupos de canal",
+            Tab::ChannelPerms => "Canais",
+            Tab::ClientPerms => "Pessoas",
+            Tab::MyPermissions => "Minhas permissões",
+            Tab::Bans => "Banimentos",
+        }
+    }
+
+    fn about(self) -> &'static str {
+        match self {
+            Tab::Overview => "O que todos veem ao entrar no servidor.",
+            Tab::Groups => "Cargos que valem no servidor inteiro.",
+            Tab::ChannelGroups => "Cargos que valem só dentro de um canal.",
+            Tab::ChannelPerms => "Regras de um canal específico.",
+            Tab::ClientPerms => "Regras de uma pessoa específica.",
+            Tab::MyPermissions => "O que você pode fazer no canal onde está.",
+            Tab::Bans => "Quem está impedido de entrar.",
+        }
+    }
+}
+
+/// The side navigation: a heading and the pages under it.
+const NAV: [(&str, &[Tab]); 4] = [
+    ("Servidor", &[Tab::Overview]),
+    ("Grupos", &[Tab::Groups, Tab::ChannelGroups]),
+    (
+        "Permissões",
+        &[Tab::ChannelPerms, Tab::ClientPerms, Tab::MyPermissions],
+    ),
+    ("Moderação", &[Tab::Bans]),
+];
+const NAV_WIDTH: f32 = 210.0;
+const WINDOW_SIZE: [f32; 2] = [920.0, 600.0];
+const MAX_PEOPLE: u32 = 1024;
+/// Permission names offered while one is being typed.
+const SUGGESTIONS: usize = 6;
+
+/// The server's settings as the form has them.
+#[derive(Clone, PartialEq, Eq)]
+struct ServerDraft {
+    name: String,
+    welcome: String,
+    max_clients: u32,
+    password: String,
+    remove_password: bool,
+}
+
+impl ServerDraft {
+    fn of(server: &crate::protocol::ServerInfo) -> Self {
+        Self {
+            name: server.name.clone(),
+            welcome: server.welcome_message.clone(),
+            max_clients: u32::from(server.max_clients),
+            password: String::new(),
+            remove_password: false,
+        }
+    }
+
+    /// The `server_edit` arguments: only what differs from `server`; `None`
+    /// when nothing does.
+    fn changes(&self, server: &crate::protocol::ServerInfo) -> Option<Value> {
+        let before = Self::of(server);
+        let mut args = serde_json::Map::new();
+        if self.name.trim() != before.name.trim() && !self.name.trim().is_empty() {
+            args.insert("name".into(), json!(self.name.trim()));
+        }
+        if self.welcome.trim() != before.welcome.trim() {
+            args.insert("welcome_message".into(), json!(self.welcome.trim()));
+        }
+        if self.max_clients != before.max_clients {
+            args.insert("max_clients".into(), json!(self.max_clients));
+        }
+        if self.remove_password {
+            args.insert("password".into(), json!(""));
+        } else if !self.password.is_empty() {
+            args.insert("password".into(), json!(self.password));
+        }
+        (!args.is_empty()).then_some(Value::Object(args))
     }
 }
 
 pub(super) struct Panel {
     tab: Tab,
+    /// Edits to the server's settings not yet saved.
+    draft: Option<ServerDraft>,
+    token: String,
+    /// Narrows the list of channels or people.
+    subject_filter: String,
     groups: Vec<Row>,
     group: Option<u64>,
     permissions: Vec<Row>,
@@ -374,6 +484,8 @@ pub(super) struct Admin {
     toast: Option<Toast>,
     /// Permission id to name, once the server's list was read.
     catalog: HashMap<u32, String>,
+    /// Permission name to the server's own description of it.
+    descriptions: HashMap<String, String>,
     catalog_asked: bool,
     catalog_loaded: bool,
     own_permissions: Option<(u64, Result<Vec<Row>, String>)>,
@@ -735,6 +847,16 @@ impl App {
         }
         match purpose {
             Purpose::Done(text) => self.toast(text, false),
+            Purpose::ServerSaved => {
+                self.toast("Servidor atualizado.", false);
+                if let Some(panel) = self.admin.panel.as_mut() {
+                    panel.draft = None;
+                }
+            }
+            Purpose::KeyUsed => {
+                self.toast("Chave aceita. Suas permissões foram atualizadas.", false);
+                self.refresh_own_permissions();
+            }
             Purpose::Edited(kind, group, text) => {
                 self.toast(text, false);
                 if let Some(panel) = self.admin.panel.as_mut().filter(|p| p.group == Some(group)) {
@@ -802,6 +924,14 @@ impl App {
                         let id = number(row, "permid")? as u32;
                         let name = row.get("permname").or_else(|| row.get("permsid"))?;
                         Some((id, name.clone()))
+                    })
+                    .collect();
+                self.admin.descriptions = rows
+                    .iter()
+                    .filter_map(|row| {
+                        let name = row.get("permname").or_else(|| row.get("permsid"))?;
+                        let about = row.get("permdesc").filter(|text| !text.is_empty())?;
+                        Some((name.clone(), about.clone()))
                     })
                     .collect();
                 self.admin.catalog_loaded = !self.admin.catalog.is_empty();
@@ -885,6 +1015,8 @@ impl App {
             | Purpose::Edited(..)
             | Purpose::GroupsChanged(..)
             | Purpose::MemberChanged(..)
+            | Purpose::ServerSaved
+            | Purpose::KeyUsed
             | Purpose::OwnPermissions { .. }
             | Purpose::MyPermissions(_) => {}
         }
@@ -961,7 +1093,10 @@ impl App {
     /// Opens the groups, permissions and bans window.
     pub(super) fn open_admin_window(&mut self) {
         self.admin.panel = Some(Panel {
-            tab: Tab::Groups,
+            tab: Tab::Overview,
+            draft: None,
+            token: String::new(),
+            subject_filter: String::new(),
             groups: Vec::new(),
             group: None,
             permissions: Vec::new(),
@@ -972,7 +1107,6 @@ impl App {
             new_value: 1,
             ask: None,
         });
-        self.admin_send(Purpose::Groups(Kind::Server), "server_groups", json!({}));
         if !self.admin.catalog_asked {
             self.admin.catalog_asked = true;
             self.admin_send(Purpose::Catalog, "permission_list", json!({}));
@@ -1444,58 +1578,60 @@ impl App {
         };
         let mut open = true;
         let mut requests: Vec<(Purpose, &'static str, Value)> = Vec::new();
+        let screen = ctx.content_rect().size();
+        let size = [
+            WINDOW_SIZE[0].min(screen.x - 40.0),
+            WINDOW_SIZE[1].min(screen.y - 80.0),
+        ];
         egui::Window::new("Administração do servidor")
             .open(&mut open)
             .collapsible(false)
-            .default_size([780.0, 480.0])
-            .max_size([1000.0, 640.0])
+            .default_pos(ctx.content_rect().center() - egui::vec2(size[0], size[1]) * 0.5)
+            .default_size(size)
+            .max_size([1100.0, 760.0])
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, label) in [
-                        (Tab::Groups, "Grupos e permissões"),
-                        (Tab::ChannelGroups, "Grupos de canal"),
-                        (Tab::ChannelPerms, "Canais"),
-                        (Tab::ClientPerms, "Pessoas"),
-                        (Tab::Bans, "Banimentos"),
-                        (Tab::MyPermissions, "Minhas permissões"),
-                    ] {
-                        if ui.selectable_label(panel.tab == tab, label).clicked()
-                            && panel.tab != tab
-                        {
-                            panel.tab = tab;
-                            if let Some(kind) = tab.kind() {
-                                // The list on screen belongs to the other kind.
-                                panel.groups.clear();
-                                panel.group = None;
-                                panel.permissions.clear();
-                                panel.permissions_loaded = false;
-                                if kind.is_group() {
-                                    requests.push((Purpose::Groups(kind), kind.list(), json!({})));
-                                }
-                            } else if tab == Tab::Bans {
-                                requests.push((Purpose::Bans, "ban_list", json!({})));
+                let height = ui.available_height().max(360.0);
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(NAV_WIDTH, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_height(height);
+                            self.admin_nav(ui, &mut panel, &mut requests);
+                        },
+                    );
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_height(height);
+                        ui.label(
+                            RichText::new(panel.tab.title())
+                                .font(FontId::new(20.0, theme::semibold()))
+                                .color(theme::TEXT),
+                        );
+                        ui.label(RichText::new(panel.tab.about()).color(theme::TEXT_3));
+                        ui.add_space(12.0);
+                        match panel.tab {
+                            Tab::Overview => self.overview_tab(ui, &mut panel, &mut requests),
+                            Tab::Groups => {
+                                self.groups_tab(ui, &mut panel, &mut requests, Kind::Server)
                             }
+                            Tab::ChannelGroups => {
+                                self.groups_tab(ui, &mut panel, &mut requests, Kind::Channel)
+                            }
+                            Tab::ChannelPerms => {
+                                self.groups_tab(ui, &mut panel, &mut requests, Kind::ChannelPerm)
+                            }
+                            Tab::ClientPerms => {
+                                self.groups_tab(ui, &mut panel, &mut requests, Kind::ClientPerm)
+                            }
+                            Tab::Bans => {
+                                let can_remove = self.admin.own_true("b_client_ban_delete");
+                                bans_tab(ui, &panel, &mut requests, can_remove)
+                            }
+                            Tab::MyPermissions => self.my_permissions_tab(ui, &mut requests),
                         }
-                    }
+                    });
                 });
-                ui.separator();
-                match panel.tab {
-                    Tab::Groups => self.groups_tab(ui, &mut panel, &mut requests, Kind::Server),
-                    Tab::ChannelGroups => {
-                        self.groups_tab(ui, &mut panel, &mut requests, Kind::Channel)
-                    }
-                    Tab::ChannelPerms => {
-                        self.groups_tab(ui, &mut panel, &mut requests, Kind::ChannelPerm)
-                    }
-                    Tab::ClientPerms => {
-                        self.groups_tab(ui, &mut panel, &mut requests, Kind::ClientPerm)
-                    }
-                    Tab::Bans => {
-                        let can_remove = self.admin.own_true("b_client_ban_delete");
-                        bans_tab(ui, &panel, &mut requests, can_remove)
-                    }
-                    Tab::MyPermissions => self.my_permissions_tab(ui, &mut requests),
-                }
             });
         for (purpose, action, args) in requests {
             self.admin_send(purpose, action, args);
@@ -1506,6 +1642,170 @@ impl App {
         if open {
             self.admin.panel = Some(panel);
         }
+    }
+
+    fn admin_nav(
+        &self,
+        ui: &mut egui::Ui,
+        panel: &mut Panel,
+        requests: &mut Vec<(Purpose, &'static str, Value)>,
+    ) {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (heading, tabs) in NAV {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(heading)
+                    .font(FontId::new(12.0, theme::semibold()))
+                    .color(theme::TEXT_3),
+            );
+            for &tab in tabs {
+                if !self.nav_item(ui, tab.glyph(), tab.title(), panel.tab == tab)
+                    || panel.tab == tab
+                {
+                    continue;
+                }
+                panel.tab = tab;
+                if let Some(kind) = tab.kind() {
+                    // The list on screen belongs to the other kind.
+                    panel.groups.clear();
+                    panel.group = None;
+                    panel.permissions.clear();
+                    panel.permissions_loaded = false;
+                    panel.subject_filter.clear();
+                    if kind.is_group() {
+                        requests.push((Purpose::Groups(kind), kind.list(), json!({})));
+                    }
+                } else if tab == Tab::Bans {
+                    requests.push((Purpose::Bans, "ban_list", json!({})));
+                }
+            }
+        }
+    }
+
+    /// The server's own settings, and redeeming a privilege key.
+    fn overview_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        panel: &mut Panel,
+        requests: &mut Vec<(Purpose, &'static str, Value)>,
+    ) {
+        let Some((server, people, channels)) = self
+            .snapshot
+            .as_ref()
+            .map(|s| (s.server.clone(), s.clients.len(), s.channels.len()))
+        else {
+            ui.label(RichText::new("Sem conexão com o servidor.").color(theme::TEXT_3));
+            return;
+        };
+        let can_name = self.admin.own_true("b_virtualserver_modify_name");
+        let can_welcome = self.admin.own_true("b_virtualserver_modify_welcomemessage");
+        let can_max = self.admin.own_true("b_virtualserver_modify_maxclients");
+        let can_password = self.admin.own_true("b_virtualserver_modify_password");
+        egui::ScrollArea::vertical()
+            .id_salt("admin-overview")
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    stat(
+                        ui,
+                        "Pessoas",
+                        &format!("{people} de {}", server.max_clients),
+                    );
+                    stat(ui, "Canais", &channels.to_string());
+                    stat(ui, "Versão", &server.version);
+                    stat(ui, "Sistema", &server.platform);
+                });
+                ui.add_space(16.0);
+
+                let mut draft = panel
+                    .draft
+                    .clone()
+                    .unwrap_or_else(|| ServerDraft::of(&server));
+                let width = ui.available_width().min(460.0);
+                ui.label("Nome do servidor");
+                ui.add_enabled(
+                    can_name,
+                    egui::TextEdit::singleline(&mut draft.name).desired_width(width),
+                );
+                ui.add_space(8.0);
+                ui.label("Mensagem de boas-vindas");
+                ui.add_enabled(
+                    can_welcome,
+                    egui::TextEdit::multiline(&mut draft.welcome)
+                        .desired_width(width)
+                        .desired_rows(3),
+                );
+                ui.add_space(8.0);
+                ui.label("Limite de pessoas");
+                ui.add_enabled(
+                    can_max,
+                    egui::DragValue::new(&mut draft.max_clients).range(1..=MAX_PEOPLE),
+                );
+                ui.add_space(8.0);
+                ui.label("Nova senha (vazio mantém a atual)");
+                ui.add_enabled(
+                    can_password && !draft.remove_password,
+                    egui::TextEdit::singleline(&mut draft.password)
+                        .password(true)
+                        .desired_width(width),
+                );
+                ui.add_enabled(
+                    can_password,
+                    egui::Checkbox::new(&mut draft.remove_password, "Remover a senha do servidor"),
+                );
+                ui.add_space(12.0);
+
+                let changes = draft.changes(&server);
+                if can_name || can_welcome || can_max || can_password {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(changes.is_some(), |ui| {
+                            if theme::button(ui, "Salvar", None, Tone::Primary, 120.0).clicked() {
+                                if let Some(args) = changes.clone() {
+                                    requests.push((Purpose::ServerSaved, "server_edit", args));
+                                }
+                            }
+                            if theme::button(ui, "Desfazer", None, Tone::Secondary, 110.0).clicked()
+                            {
+                                draft = ServerDraft::of(&server);
+                            }
+                        });
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("Você não tem permissão para mudar estes dados.")
+                            .color(theme::TEXT_3),
+                    );
+                }
+                panel.draft = (draft != ServerDraft::of(&server)).then_some(draft);
+
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Chave de privilégio").font(FontId::new(15.0, theme::semibold())),
+                );
+                ui.label(
+                    RichText::new("Recebeu uma chave do dono do servidor? Use aqui.")
+                        .color(theme::TEXT_3),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut panel.token)
+                            .password(true)
+                            .desired_width(width - 130.0),
+                    );
+                    let token = panel.token.trim().to_owned();
+                    ui.add_enabled_ui(!token.is_empty(), |ui| {
+                        if theme::button(ui, "Usar chave", None, Tone::Secondary, 120.0).clicked() {
+                            requests.push((
+                                Purpose::KeyUsed,
+                                "use_token",
+                                json!({ "token": token }),
+                            ));
+                            panel.token.clear();
+                        }
+                    });
+                });
+            });
     }
 
     fn my_permissions_tab(
@@ -1674,9 +1974,10 @@ impl App {
                 .own_value("b_permission_modify_power_ignore")
                 .is_some()
             && self.admin.own_value(kind.own_gate_permission()).is_some();
+        let height = ui.available_height().max(280.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
-                egui::vec2(210.0, 380.0),
+                egui::vec2(190.0, height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     egui::ScrollArea::vertical()
@@ -1723,12 +2024,20 @@ impl App {
                             }
                             if kind.is_group() {
                                 ui.separator();
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut panel.subject_filter)
+                                        .hint_text("Buscar")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.add_space(4.0);
                             }
+                            let wanted = panel.subject_filter.trim().to_lowercase();
                             for (id, label) in self.subjects(panel, kind) {
-                                if ui
-                                    .selectable_label(panel.group == Some(id), label)
-                                    .clicked()
-                                {
+                                if !wanted.is_empty() && !label.to_lowercase().contains(&wanted) {
+                                    continue;
+                                }
+                                if subject_row(ui, &label, panel.group == Some(id)) {
                                     panel.group = Some(id);
                                     panel.permissions.clear();
                                     panel.permissions_loaded = false;
@@ -1744,7 +2053,7 @@ impl App {
             );
             ui.separator();
             ui.vertical(|ui| {
-                ui.set_min_width(500.0);
+                ui.set_min_width(360.0);
                 if panel.group.is_none() {
                     ui.label(
                         RichText::new(match kind {
@@ -1800,7 +2109,7 @@ impl App {
                 };
                 egui::ScrollArea::vertical()
                     .id_salt("admin-perms")
-                    .max_height(280.0)
+                    .max_height((ui.available_height() - 110.0).max(140.0))
                     .show(ui, |ui| {
                         let filter = panel.filter.trim().to_lowercase();
                         egui::Grid::new("admin-perm-grid")
@@ -1824,7 +2133,10 @@ impl App {
                                         );
                                     let negated = field(row, "permnegated") == "1";
                                     let skip = field(row, "permskip") == "1";
-                                    ui.label(&name);
+                                    let label = ui.label(&name);
+                                    if let Some(about) = self.admin.descriptions.get(&name) {
+                                        label.on_hover_text(about);
+                                    }
                                     if let (true, Some(mut number)) = (can_edit, parsed) {
                                         if name.starts_with("b_") {
                                             let mut on = number != 0;
@@ -1935,6 +2247,27 @@ impl App {
                             panel.new_name.clear();
                         }
                     });
+                    let typed = panel.new_name.trim().to_lowercase();
+                    if typed.len() >= 3 && !self.admin.catalog_has(&typed) {
+                        let mut found: Vec<&String> = self
+                            .admin
+                            .catalog
+                            .values()
+                            .filter(|name| name.contains(&typed))
+                            .collect();
+                        found.sort();
+                        let mut picked = None;
+                        ui.horizontal_wrapped(|ui| {
+                            for name in found.into_iter().take(SUGGESTIONS) {
+                                if ui.small_button(name).clicked() {
+                                    picked = Some(name.clone());
+                                }
+                            }
+                        });
+                        if let Some(name) = picked {
+                            panel.new_name = name;
+                        }
+                    }
                 }
             });
         });
@@ -1947,8 +2280,12 @@ fn bans_tab(
     requests: &mut Vec<(Purpose, &'static str, Value)>,
     can_remove: bool,
 ) {
+    if ui.button("Atualizar lista").clicked() {
+        requests.push((Purpose::Bans, "ban_list", json!({})));
+    }
+    ui.add_space(8.0);
     if panel.bans.is_empty() {
-        ui.label(RichText::new("Nenhum banimento.").color(theme::TEXT_3));
+        ui.label(RichText::new("Ninguém está banido.").color(theme::TEXT_3));
         return;
     }
     egui::ScrollArea::vertical()
@@ -1958,48 +2295,110 @@ fn bans_tab(
                 let Some(id) = number(ban, "banid") else {
                     continue;
                 };
-                let who = [field(ban, "ip"), field(ban, "name"), field(ban, "uid")]
+                let who = ["lastnickname", "name", "uid", "ip"]
                     .into_iter()
-                    .find(|s| !s.is_empty())
+                    .map(|key| field(ban, key))
+                    .find(|text| !text.is_empty())
                     .unwrap_or_else(|| format!("#{id}"));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(who)
-                            .font(FontId::new(14.0, theme::semibold()))
-                            .color(theme::TEXT),
-                    );
-                    let reason = field(ban, "reason");
-                    if !reason.is_empty() {
-                        ui.label(RichText::new(reason).color(theme::TEXT_2));
-                    }
-                    let seconds = number(ban, "duration").unwrap_or(0);
-                    ui.label(
-                        RichText::new(if seconds == 0 {
-                            "para sempre".to_string()
-                        } else {
-                            format!("{} min", seconds.div_ceil(60))
-                        })
-                        .color(theme::TEXT_3),
-                    );
-                    if can_remove {
-                        if ui.small_button("Remover").clicked() {
-                            requests.push((
-                                Purpose::Done("Banimento removido."),
-                                "ban_remove",
-                                json!({ "id": id }),
-                            ));
-                            requests.push((Purpose::Bans, "ban_list", json!({})));
-                        }
-                    } else {
-                        ui.label(
-                            RichText::new("Somente leitura")
-                                .small()
-                                .color(theme::TEXT_3),
-                        );
-                    }
-                });
+                egui::Frame::new()
+                    .fill(theme::SURFACE_RAISED)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((ui.available_width() - 120.0).max(160.0));
+                                ui.label(
+                                    RichText::new(who)
+                                        .font(FontId::new(14.0, theme::semibold()))
+                                        .color(theme::TEXT),
+                                );
+                                let reason = field(ban, "reason");
+                                if !reason.is_empty() {
+                                    ui.label(RichText::new(reason).color(theme::TEXT_2));
+                                }
+                                let mut facts = ban_length(number(ban, "duration").unwrap_or(0));
+                                let by = field(ban, "invokername");
+                                if !by.is_empty() {
+                                    facts = format!("{facts}, por {by}");
+                                }
+                                ui.label(RichText::new(facts).small().color(theme::TEXT_3));
+                            });
+                            if can_remove
+                                && theme::button(ui, "Remover", None, Tone::Secondary, 100.0)
+                                    .clicked()
+                            {
+                                requests.push((
+                                    Purpose::Done("Banimento removido."),
+                                    "ban_remove",
+                                    json!({ "id": id }),
+                                ));
+                                requests.push((Purpose::Bans, "ban_list", json!({})));
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
             }
         });
+}
+
+/// How long a ban was set for, in words.
+fn ban_length(seconds: u64) -> String {
+    match seconds {
+        0 => "Para sempre".to_string(),
+        s if s % 86_400 == 0 => format!("Por {} dia(s)", s / 86_400),
+        s if s % 3_600 == 0 => format!("Por {} hora(s)", s / 3_600),
+        s => format!("Por {} min", s.div_ceil(60)),
+    }
+}
+
+/// One figure about the server.
+fn stat(ui: &mut egui::Ui, label: &str, value: &str) {
+    egui::Frame::new()
+        .fill(theme::SURFACE_RAISED)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new(label).small().color(theme::TEXT_3));
+                ui.label(
+                    RichText::new(value)
+                        .font(FontId::new(14.0, theme::semibold()))
+                        .color(theme::TEXT),
+                );
+            });
+        });
+}
+
+/// A full-width row of the list of groups, channels or people.
+fn subject_row(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let painter = ui.painter();
+    if response.has_focus() {
+        theme::focus_ring(painter, rect);
+    }
+    if selected {
+        painter.rect_filled(rect, CornerRadius::same(6), theme::ACCENT_SOFT);
+    } else if response.hovered() {
+        painter.rect_filled(rect, CornerRadius::same(6), theme::SURFACE_HOVER);
+    }
+    let ink = if selected { theme::TEXT } else { theme::TEXT_2 };
+    let text = theme::fit_text(
+        painter,
+        label,
+        FontId::new(13.0, theme::medium()),
+        ink,
+        rect.width() - 16.0,
+    );
+    painter.galley(
+        egui::pos2(rect.left() + 8.0, rect.center().y - text.size().y / 2.0),
+        text,
+        ink,
+    );
+    response.clicked()
 }
 
 /// A full-width text field that takes the keyboard when nothing else has it,
@@ -2086,6 +2485,37 @@ mod tests {
         let locked = channel_edit_args(4, ("Sala", "Sala"), ("", ""), "s3nha").unwrap();
         assert_eq!(locked, json!({ "id": 4, "password": "s3nha" }));
         assert_eq!(channel_edit_args(4, ("Sala", "Sala "), ("", ""), ""), None);
+    }
+
+    #[test]
+    fn saving_the_server_sends_only_what_changed() {
+        let server = crate::protocol::ServerInfo {
+            name: "Casa".into(),
+            max_clients: 32,
+            welcome_message: "oi".into(),
+            ..Default::default()
+        };
+        let mut draft = ServerDraft::of(&server);
+        assert_eq!(draft.changes(&server), None);
+        draft.name = "  ".into();
+        assert_eq!(draft.changes(&server), None, "a server keeps its name");
+        draft.name = " Nova casa ".into();
+        draft.max_clients = 16;
+        assert_eq!(
+            draft.changes(&server),
+            Some(json!({ "name": "Nova casa", "max_clients": 16 }))
+        );
+        let mut draft = ServerDraft::of(&server);
+        draft.remove_password = true;
+        assert_eq!(draft.changes(&server), Some(json!({ "password": "" })));
+    }
+
+    #[test]
+    fn a_ban_length_reads_in_words() {
+        assert_eq!(ban_length(0), "Para sempre");
+        assert_eq!(ban_length(3_600), "Por 1 hora(s)");
+        assert_eq!(ban_length(604_800), "Por 7 dia(s)");
+        assert_eq!(ban_length(90), "Por 2 min");
     }
 
     #[test]

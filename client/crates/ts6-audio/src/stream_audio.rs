@@ -1,6 +1,7 @@
 //! Audio of a screen share being watched: Opus (stereo, 48 kHz) from the
 //! stream's WebRTC audio track -> mono -> mixed into the playback callback next
-//! to voice. One stream is watched at a time, so the sink is process-wide.
+//! to voice. Each stream watched at once has a process-wide sink of its own, with
+//! its own volume and mute.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -106,10 +107,18 @@ impl StreamAudio {
     }
 }
 
-/// The process-wide sink.
-pub fn stream_audio() -> &'static StreamAudio {
-    static SINK: OnceLock<StreamAudio> = OnceLock::new();
-    SINK.get_or_init(StreamAudio::default)
+/// Streams that can be watched, and heard, at once.
+pub const STREAM_SINKS: usize = 2;
+
+/// Every stream sink, for the playback callback to mix.
+pub fn stream_sinks() -> &'static [StreamAudio; STREAM_SINKS] {
+    static SINKS: OnceLock<[StreamAudio; STREAM_SINKS]> = OnceLock::new();
+    SINKS.get_or_init(Default::default)
+}
+
+/// The sink of the stream in `slot` (below `STREAM_SINKS`).
+pub fn stream_audio(slot: usize) -> &'static StreamAudio {
+    &stream_sinks()[slot]
 }
 
 /// Decodes the stream's stereo Opus to mono.

@@ -48,10 +48,14 @@ enum Internal {
     Failed(u64, FailReason),
 }
 
-/// Whether the watched stream is on screen. Hidden, its connection stays up
-/// (see `StreamRegistry::hide`) but its video is not decoded and its sound is
-/// not played. One stream is watched at a time.
-static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Where a worker's stream goes, and whether it is on screen. Hidden, its
+/// connection stays up (see `StreamRegistry::hide`) but its video is not
+/// decoded and its sound is not played.
+#[derive(Clone)]
+struct Output {
+    slot: usize,
+    visible: Arc<AtomicBool>,
+}
 
 struct Active {
     stream: String,
@@ -64,7 +68,15 @@ struct Active {
     connected: Arc<AtomicBool>,
 }
 
-pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<WorkerEvent>) {
+pub(super) async fn run(
+    mut commands: Receiver<WorkerCommand>,
+    events: Sender<WorkerEvent>,
+    slot: usize,
+) {
+    let output = Output {
+        slot,
+        visible: Arc::new(AtomicBool::new(true)),
+    };
     let (internal_tx, mut internal) = tokio::sync::mpsc::unbounded_channel();
     let mut active: Option<Active> = None;
     loop {
@@ -90,8 +102,8 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                             continue;
                         }
                     }
-                    close(&mut active).await;
-                    match start(&stream, &sdp, &events, &internal_tx).await {
+                    close(&mut active, slot).await;
+                    match start(&stream, &sdp, &events, &internal_tx, &output).await {
                         Ok(started) => active = Some(started),
                         Err(reason) => fail(&events, stream, reason),
                     }
@@ -117,8 +129,13 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                         }
                     }
                 }
-                Some(WorkerCommand::Visible(on)) => VISIBLE.store(on, Ordering::Relaxed),
-                Some(WorkerCommand::Close) => close(&mut active).await,
+                Some(WorkerCommand::Visible(on)) => output.visible.store(on, Ordering::Relaxed),
+                // The next stream of this slot starts on screen. A new offer
+                // for a hidden one keeps it hidden.
+                Some(WorkerCommand::Close) => {
+                    close(&mut active, slot).await;
+                    output.visible.store(true, Ordering::Relaxed);
+                }
             },
             Some(notice) = internal.recv() => {
                 let Some(current) = active.as_mut() else { continue };
@@ -129,7 +146,7 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                     }
                     Internal::Failed(generation, reason) if generation == current.generation => {
                         let stream = current.stream.clone();
-                        close(&mut active).await;
+                        close(&mut active, slot).await;
                         fail(&events, stream, reason);
                     }
                     _ => {}
@@ -143,13 +160,13 @@ pub(super) async fn run(mut commands: Receiver<WorkerCommand>, events: Sender<Wo
                     } else {
                         FailReason::Network
                     };
-                    close(&mut active).await;
+                    close(&mut active, slot).await;
                     fail(&events, stream, reason);
                 }
             }
         }
     }
-    close(&mut active).await;
+    close(&mut active, slot).await;
 }
 
 /// Our answer to a new offer on an existing connection, shaped like the first
@@ -178,10 +195,10 @@ fn fail(events: &Sender<WorkerEvent>, stream: String, reason: FailReason) {
     let _ = events.try_send(WorkerEvent::Failed { stream, reason });
 }
 
-async fn close(active: &mut Option<Active>) {
+async fn close(active: &mut Option<Active>, slot: usize) {
     if let Some(current) = active.take() {
-        frames().close();
-        ts6_audio::stream_audio::stream_audio().clear();
+        frames(slot).close();
+        ts6_audio::stream_audio::stream_audio(slot).clear();
         // Closing a failed peer could hang forever, which wedged the worker
         // ("queue full") and left the old peer talking to the publisher.
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, current.peer.close()).await;
@@ -297,6 +314,7 @@ async fn start(
     sdp: &str,
     events: &Sender<WorkerEvent>,
     internal: &UnboundedSender<Internal>,
+    output: &Output,
 ) -> Result<Active, FailReason> {
     check_offer(sdp).map_err(|_| FailReason::Unsupported)?;
     let (runtime, own) = ts6_stream::owned_media_runtime().ok_or(FailReason::Network)?;
@@ -327,11 +345,15 @@ async fn start(
     let registry = register_default_interceptors(Registry::new(), &mut engine)
         .map_err(|_| FailReason::Network)?;
 
-    let generation = frames().open();
+    let generation = frames(output.slot).open();
     let keyframe = Arc::new(AtomicBool::new(false));
-    let decode = spawn_decoder(generation, internal.clone(), Arc::clone(&keyframe))
-        .map_err(|_| FailReason::NoDecoder)?;
-    VISIBLE.store(true, Ordering::Relaxed);
+    let decode = spawn_decoder(
+        output.slot,
+        generation,
+        internal.clone(),
+        Arc::clone(&keyframe),
+    )
+    .map_err(|_| FailReason::NoDecoder)?;
     let connected = Arc::new(AtomicBool::new(false));
     let handler = Arc::new(Viewer {
         connected: Arc::clone(&connected),
@@ -342,6 +364,7 @@ async fn start(
         decode,
         keyframe,
         runtime: Arc::clone(&runtime),
+        output: output.clone(),
     });
     let mut addresses = vec!["0.0.0.0:0".to_string()];
     if ts6_stream::vpn_allowed() && std::net::UdpSocket::bind("[::]:0").is_ok() {
@@ -377,7 +400,7 @@ async fn start(
             ts6_stream::shape(&answer.sdp, level, 2)
         }
         _ => {
-            frames().close();
+            frames(output.slot).close();
             let _ = tokio::time::timeout(CLOSE_TIMEOUT, peer.close()).await;
             return Err(FailReason::Unsupported);
         }
@@ -408,6 +431,7 @@ async fn start(
 /// Decodes on its own thread (Media Foundation is per-thread). The thread
 /// ends when the last sender of its queue is dropped.
 fn spawn_decoder(
+    slot: usize,
     generation: u64,
     internal: UnboundedSender<Internal>,
     keyframe: Arc<AtomicBool>,
@@ -442,7 +466,7 @@ fn spawn_decoder(
                     match result {
                         Ok(Some(frame)) => {
                             shown += 1;
-                            frames().publish(generation, frame);
+                            frames(slot).publish(generation, frame);
                             if std::mem::take(&mut first) {
                                 let _ = internal.send(Internal::Playing(generation));
                             }
@@ -454,7 +478,7 @@ fn spawn_decoder(
             }
             #[cfg(not(windows))]
             {
-                let _ = (queue, keyframe);
+                let _ = (queue, keyframe, slot);
                 let _ = internal.send(Internal::Failed(generation, FailReason::NoDecoder));
             }
         })?;
@@ -488,6 +512,7 @@ struct Viewer {
     /// Set when frames were dropped or failed: skip to the next keyframe.
     keyframe: Arc<AtomicBool>,
     runtime: Arc<dyn webrtc::runtime::Runtime>,
+    output: Output,
 }
 
 #[async_trait::async_trait]
@@ -525,7 +550,8 @@ impl PeerConnectionEventHandler for Viewer {
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         match track.kind().await {
             RtpCodecKind::Audio => {
-                self.runtime.spawn(Box::pin(play_audio(track)));
+                self.runtime
+                    .spawn(Box::pin(play_audio(track, self.output.clone())));
                 return;
             }
             RtpCodecKind::Video => {}
@@ -536,6 +562,7 @@ impl PeerConnectionEventHandler for Viewer {
         };
         let decode = self.decode.clone();
         let keyframe = Arc::clone(&self.keyframe);
+        let on_screen = Arc::clone(&self.output.visible);
         self.runtime.spawn(Box::pin(async move {
             let mut builder = new_sample_builder();
             let mut waiting_key = true;
@@ -571,7 +598,7 @@ impl PeerConnectionEventHandler for Viewer {
                     since = now;
                 }
                 builder.push(now, packet);
-                let visible = VISIBLE.load(Ordering::Relaxed);
+                let visible = on_screen.load(Ordering::Relaxed);
                 while let Some(sample) = builder.pop(now) {
                     samples += 1;
                     if !visible {
@@ -635,12 +662,12 @@ impl PeerConnectionEventHandler for Viewer {
 }
 
 /// Decodes the stream's Opus track and hands it to playback.
-async fn play_audio(track: Arc<dyn TrackRemote>) {
+async fn play_audio(track: Arc<dyn TrackRemote>, output: Output) {
     use ts6_audio::stream_audio::{stream_audio, StreamDecoder};
     let Ok(mut decoder) = StreamDecoder::new() else {
         return;
     };
-    let sink = stream_audio();
+    let sink = stream_audio(output.slot);
     let mut last: Option<u16> = None;
     let (mut packets, mut concealed, mut since) = (0u32, 0u32, Instant::now());
     while let Some(event) = track.poll().await {
@@ -649,7 +676,7 @@ async fn play_audio(track: Arc<dyn TrackRemote>) {
             TrackRemoteEvent::OnEnded => break,
             _ => continue,
         };
-        if !VISIBLE.load(Ordering::Relaxed) {
+        if !output.visible.load(Ordering::Relaxed) {
             // Hidden: silent, and no concealment for the gap when shown again.
             last = None;
             continue;

@@ -4,8 +4,10 @@
 pub mod decode;
 pub mod frame;
 pub mod offer;
-/// Volume and mute of the watched stream's sound, for the window.
+/// Volume and mute of each watched stream's sound, for the window.
 pub use ts6_audio::stream_audio::{stream_audio, MAX_STREAM_VOLUME};
+/// Streams that can be watched at once, each in a slot of its own.
+pub const MAX_WATCH: usize = ts6_audio::stream_audio::STREAM_SINKS;
 mod peer;
 
 #[cfg(all(test, windows))]
@@ -73,23 +75,26 @@ impl std::fmt::Debug for WorkerEvent {
 const COMMAND_QUEUE: usize = 1 + peer::MAX_REMOTE_CANDIDATES + 1;
 
 /// One WebRTC viewer on its own thread with its own runtime, so the session
-/// loop never awaits WebRTC work.
+/// loop never awaits WebRTC work. Its picture and sound go to its slot.
 pub struct StreamWorker {
     commands: Option<tokio::sync::mpsc::Sender<WorkerCommand>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl StreamWorker {
-    pub fn spawn(events: tokio::sync::mpsc::Sender<WorkerEvent>) -> std::io::Result<Self> {
+    pub fn spawn(
+        events: tokio::sync::mpsc::Sender<WorkerEvent>,
+        slot: usize,
+    ) -> std::io::Result<Self> {
         let (commands, queue) = tokio::sync::mpsc::channel(COMMAND_QUEUE);
         let thread = std::thread::Builder::new()
-            .name("stream-viewer".into())
+            .name(format!("stream-viewer-{slot}"))
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime.block_on(peer::run(queue, events)),
+                    Ok(runtime) => runtime.block_on(peer::run(queue, events, slot)),
                     Err(error) => tracing::warn!(%error, "stream viewer runtime failed"),
                 }
             })?;

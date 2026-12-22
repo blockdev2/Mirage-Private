@@ -133,7 +133,7 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
     let offer = publisher.local_description().await.unwrap().sdp;
 
     let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     assert!(worker
         .send(WorkerCommand::Offer {
             stream: "s".into(),
@@ -146,7 +146,7 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
     let mut sending = None;
     let mut audio_task = None;
     let mut playing = false;
-    while !(playing && frames().latest(0).is_some()) {
+    while !(playing && frames(0).latest(0).is_some()) {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => panic!("no decoded frame in 20 s (answered={answered}, playing={playing})"),
             Some(json) = candidate_rx.recv() => {
@@ -218,7 +218,7 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
             },
         }
     }
-    let (sequence, frame) = frames().latest(0).unwrap();
+    let (sequence, frame) = frames(0).latest(0).unwrap();
     let at = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
     let [r, g, b] = [frame.rgba[at], frame.rgba[at + 1], frame.rgba[at + 2]];
     assert!(
@@ -230,7 +230,7 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
     let mut heard = false;
     for _ in 0..40 {
         let mut mix = [0.0f32; 480];
-        ts6_audio::stream_audio::stream_audio().mix_into(&mut mix);
+        ts6_audio::stream_audio::stream_audio(0).mix_into(&mut mix);
         if mix.iter().any(|s| s.abs() > 0.05) {
             heard = true;
             break;
@@ -245,9 +245,9 @@ async fn watches_h264_from_a_webrtc_rs_publisher() {
     // Closing stops frames for good, even while the publisher still sends.
     assert!(worker.send(WorkerCommand::Close).is_ok());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(frames().latest(0).is_none());
+    assert!(frames(0).latest(0).is_none());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(frames().latest(sequence).is_none());
+    assert!(frames(0).latest(sequence).is_none());
     if let Some(task) = sending {
         task.abort();
     }
@@ -266,7 +266,7 @@ async fn a_mirage_share_carries_its_sound_on_the_stream() {
 
     let _turn = SERIAL.lock().await;
     let units = encode_fixture(640, 360, [80, 180, 20], 60);
-    ts6_audio::stream_audio::stream_audio().clear();
+    ts6_audio::stream_audio::stream_audio(0).clear();
 
     // The capture is a channel this test feeds with the encoded clip.
     let (units_tx, units_rx) = tokio::sync::mpsc::channel(8);
@@ -333,7 +333,7 @@ async fn a_mirage_share_carries_its_sound_on_the_stream() {
     assert!(sharer.send(ShareCommand::AddViewer { viewer: 9 }).is_ok());
 
     let (view_tx, mut view_events) = tokio::sync::mpsc::channel(64);
-    let viewer = StreamWorker::spawn(view_tx).unwrap();
+    let viewer = StreamWorker::spawn(view_tx, 0).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let mut playing = false;
     let mut heard = false;
@@ -364,12 +364,12 @@ async fn a_mirage_share_carries_its_sound_on_the_stream() {
             },
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 let mut mix = [0.0f32; 480];
-                ts6_audio::stream_audio::stream_audio().mix_into(&mut mix);
+                ts6_audio::stream_audio::stream_audio(0).mix_into(&mut mix);
                 heard |= mix.iter().any(|s| s.abs() > 0.05);
             }
         }
     }
-    assert!(frames().latest(0).is_some(), "the picture arrived too");
+    assert!(frames(0).latest(0).is_some(), "the picture arrived too");
 
     tone.abort();
     feeder.abort();
@@ -482,7 +482,7 @@ async fn run_lossy(
     let units = encode_fixture(1280, 720, [80, 180, 20], 90);
     let offer = publisher.offer().await.unwrap();
     let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     assert!(worker
         .send(WorkerCommand::Offer {
             stream: "s".into(),
@@ -542,7 +542,7 @@ async fn run_lossy(
 
     // 6 s of 30 fps video over the lossy path.
     armed.store(true, Ordering::Relaxed);
-    let (start_seq, _) = frames().latest(0).unwrap();
+    let (start_seq, _) = frames(0).latest(0).unwrap();
     for unit in units.iter().cycle().skip(1).take(180) {
         let _ = publisher
             .send_sample(unit.clone(), Duration::from_millis(33))
@@ -550,7 +550,7 @@ async fn run_lossy(
         tokio::time::sleep(Duration::from_millis(33)).await;
     }
     tokio::time::sleep(Duration::from_millis(600)).await;
-    let (end_seq, _) = frames().latest(0).unwrap();
+    let (end_seq, _) = frames(0).latest(0).unwrap();
     let decoded = end_seq - start_seq;
     let lost = lost.load(Ordering::Relaxed);
     assert!(worker.send(WorkerCommand::Close).is_ok());
@@ -562,7 +562,7 @@ async fn run_lossy(
 async fn refuses_offer_without_h264() {
     let _turn = SERIAL.lock().await;
     let (event_tx, mut events) = tokio::sync::mpsc::channel(8);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     let vp8 = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\n";
     assert!(worker
         .send(WorkerCommand::Offer {
@@ -656,7 +656,7 @@ a=ssrc:3333 cname:x\r
 async fn answer_keeps_the_official_offers_extension_ids() {
     let _turn = SERIAL.lock().await;
     let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     assert!(worker
         .send(WorkerCommand::Offer {
             stream: "s".into(),
@@ -707,7 +707,7 @@ async fn oracle_answer_for_a_given_offer() {
     let _turn = SERIAL.lock().await;
     let offer = std::fs::read_to_string(std::env::var("MIRAGE_ORACLE_OFFER").unwrap()).unwrap();
     let (event_tx, mut events) = tokio::sync::mpsc::channel(64);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     assert!(worker
         .send(WorkerCommand::Offer {
             stream: "s".into(),
@@ -759,7 +759,7 @@ async fn oracle_interactive_viewer() {
         .with_writer(std::io::stderr)
         .try_init();
     let (event_tx, mut events) = tokio::sync::mpsc::channel(256);
-    let worker = StreamWorker::spawn(event_tx).unwrap();
+    let worker = StreamWorker::spawn(event_tx, 0).unwrap();
     let (line_tx, mut lines) = tokio::sync::mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {

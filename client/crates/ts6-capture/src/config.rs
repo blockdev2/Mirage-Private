@@ -115,9 +115,6 @@ pub struct CaptureConfig {
     pub max_height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
-    /// The yellow border Windows draws around what is being captured. Off
-    /// works on Windows 11; older systems keep showing it.
-    pub border: bool,
 }
 
 impl Default for CaptureConfig {
@@ -128,7 +125,6 @@ impl Default for CaptureConfig {
             max_height: 720,
             fps: 30,
             bitrate_kbps: 3000,
-            border: true,
         }
     }
 }

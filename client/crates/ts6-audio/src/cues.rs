@@ -14,6 +14,18 @@ pub enum Cue {
     Leave,
     /// Someone in our channel started sharing their screen.
     ShareStarted,
+    /// We muted our microphone.
+    Muted,
+    /// We opened our microphone again.
+    Unmuted,
+    /// We turned our sound off.
+    Deafened,
+    /// We turned our sound back on.
+    Undeafened,
+    /// Someone in our channel muted their microphone or sound.
+    OtherMuted,
+    /// Someone in our channel unmuted.
+    OtherUnmuted,
 }
 
 /// Mono 48 kHz samples of the cue.
@@ -25,6 +37,23 @@ pub fn render(cue: Cue) -> Vec<f32> {
         // E5 then B4: a lower, gentler fourth downwards.
         Cue::Leave => &[(659.3, 0.0, 0.16, 0.18), (493.9, 0.095, 0.30, 0.18)],
         Cue::ShareStarted => &[(674.0, 0.0, 0.19, 0.16), (1011.0, 0.065, 0.22, 0.14)],
+        // Ours are short and dry, so they never read as a join or a leave.
+        Cue::Muted => &[(587.3, 0.0, 0.07, 0.17), (392.0, 0.055, 0.11, 0.17)],
+        Cue::Unmuted => &[(392.0, 0.0, 0.07, 0.17), (587.3, 0.055, 0.11, 0.17)],
+        // The sound switch goes one step further than the microphone's.
+        Cue::Deafened => &[
+            (587.3, 0.0, 0.07, 0.17),
+            (392.0, 0.055, 0.07, 0.17),
+            (261.6, 0.11, 0.14, 0.19),
+        ],
+        Cue::Undeafened => &[
+            (261.6, 0.0, 0.07, 0.19),
+            (392.0, 0.055, 0.07, 0.17),
+            (587.3, 0.11, 0.14, 0.17),
+        ],
+        // Someone else: one soft tick, quieter than our own.
+        Cue::OtherMuted => &[(349.2, 0.0, 0.09, 0.09)],
+        Cue::OtherUnmuted => &[(698.5, 0.0, 0.09, 0.08)],
     };
     let end = notes.iter().map(|n| n.1 + n.2).fold(0.0, f32::max);
     let rate = SAMPLE_RATE as f32;
@@ -55,6 +84,17 @@ mod tests {
         let crossings = |s: &[f32]| s.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count();
         let half = samples.len() / 2;
         crossings(&samples[half..]) as f32 - crossings(&samples[..half]) as f32
+    }
+
+    #[test]
+    fn muting_falls_unmuting_rises_and_others_are_quieter() {
+        for (off, on) in [(Cue::Muted, Cue::Unmuted), (Cue::Deafened, Cue::Undeafened)] {
+            assert!(pitch_trend(&render(off)) < 0.0);
+            assert!(pitch_trend(&render(on)) > 0.0);
+        }
+        let peak = |cue| render(cue).iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(peak(Cue::OtherMuted) < peak(Cue::Muted));
+        assert!(peak(Cue::OtherUnmuted) < peak(Cue::Unmuted));
     }
 
     #[test]
