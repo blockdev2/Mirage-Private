@@ -4,26 +4,25 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
-- **Server administration** has a side menu, a new overview page (name, welcome
-  message, limit, password and privilege keys), search, suggestions when adding
-  a permission, and a clearer ban list.
-- **Double-click a channel** of a saved server to connect straight into it; one
-  click folds it. Its chat history is in the right-click menu.
+- **Channels are entered with a double click**; one click now folds them.
+  Double-clicking a saved server's channel connects straight into it, and its
+  chat history moved to the right-click menu.
 - **Muting quickly no longer gets stuck** showing you unmuted while nobody hears
   you.
-- **Your own share's preview is sharp**, taken at the size it is shown, and
-  shows the mouse pointer.
 - **Watch two screens at once**, each with its own volume, window and
   fullscreen.
-- **Sounds** when you mute, unmute or deafen, and when someone in your channel
-  mutes or unmutes.
 - **No yellow border on Windows 10.** A game in exclusive fullscreen shared as a
   window comes out black (share the screen); rotated screens keep the border.
-- **Updates** download by themselves and install the next time Mirage opens,
-  also looking while it is next to the clock. Opening the shortcut no longer
-  closes a running Mirage to update it.
-- Mirage shows by name in the Windows volume mixer and in tools like EarTrumpet.
-- Tooltips on the stream controls are no longer drawn twice.
+- **Your own share's preview is sharp** and shows the mouse pointer.
+- **Server administration** has a side menu, an overview page (name, welcome
+  message, limit, password and privilege keys), search, suggestions for
+  permissions and a clearer ban list.
+- **Sounds** when you mute, unmute or deafen, and when someone in your channel
+  mutes or unmutes.
+- **Updates** download by themselves and install the next time Mirage opens;
+  opening the shortcut no longer closes a running Mirage.
+- Mirage is named in the Windows volume mixer.
+- Stream control tooltips are no longer drawn twice.
 
 ## 0.2.10
 
