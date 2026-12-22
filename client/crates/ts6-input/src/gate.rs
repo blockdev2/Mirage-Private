@@ -76,8 +76,11 @@ fn gate_loop(
         // Releasing the key ends the voice session with an empty packet, so
         // listeners stop showing us as speaking right away.
         if open && !pressed.load(Ordering::Relaxed) {
-            open = false;
-            let _ = sink.try_send(Vec::new());
+            // A full queue keeps it open, so the end marker is tried again.
+            open = matches!(
+                sink.try_send(Vec::new()),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_))
+            );
         }
         // Do not block on a live but idle sender: stop() must be able to join.
         let frame = match source.try_recv() {

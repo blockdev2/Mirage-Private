@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -82,9 +83,10 @@ impl Monitor {
 pub const MAX_PEER_VOLUME: f32 = 4.0;
 
 pub struct Playback {
-    pub device_name: String,
-    pub sample_rate: u32,
-    pub channels: u16,
+    /// The device asked for; `None` follows the system default.
+    pub wanted: Option<String>,
+    /// The device playing now; `None` while none could be opened.
+    device: Arc<std::sync::Mutex<Option<String>>>,
     packets: SyncSender<(u16, InAudioBuf)>,
     volumes: Volumes,
     cues: Cues,
@@ -96,6 +98,14 @@ pub struct Playback {
 }
 
 impl Playback {
+    /// The device playing now, or `None` while none could be opened.
+    pub fn device_name(&self) -> Option<String> {
+        self.device
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
     /// Interleaved frames handed to the device.
     pub fn frames_played(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
@@ -256,47 +266,196 @@ impl Renderer {
     }
 }
 
-/// Open the speakers. Received voice packets must be posted with
-/// [`Playback::enqueue`].
+/// No callback for this long means the device vanished without an error.
+const STALL: Duration = Duration::from_secs(3);
+/// Between attempts to open a device that is not there.
+const RETRY: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(50);
+
+/// What the output streams share; it outlives any one of them.
+#[derive(Clone)]
+struct Shared {
+    mixer: Arc<std::sync::Mutex<Mixer>>,
+    volumes: Volumes,
+    frames: Arc<AtomicU64>,
+    monitor: Monitor,
+    cues: Cues,
+}
+
+fn output<T: cpal::SizedSample + Send + 'static>(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    shared: &Shared,
+    lost: &Arc<AtomicBool>,
+    from_f32: fn(f32) -> T,
+) -> Result<cpal::Stream> {
+    let channels = config.channels() as usize;
+    let mut renderer = Renderer::new(
+        config.sample_rate(),
+        shared.mixer.clone(),
+        shared.volumes.clone(),
+        shared.frames.clone(),
+        shared.monitor.clone(),
+        shared.cues.clone(),
+    );
+    let mut scratch: Vec<f32> = vec![0.0; 8192];
+    let lost = lost.clone();
+    Ok(device.build_output_stream(
+        config.config(),
+        move |data: &mut [T], _| {
+            if scratch.len() < data.len() {
+                scratch.resize(data.len(), 0.0);
+            }
+            let slice = &mut scratch[..data.len()];
+            renderer.fill(slice, channels);
+            for (dst, src) in data.iter_mut().zip(slice.iter()) {
+                *dst = from_f32(*src);
+            }
+        },
+        move |error: cpal::Error| {
+            // The stream survives these; reopening on them would loop.
+            use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+            if !matches!(error.kind(), Xrun | DeviceChanged | RealtimeDenied) {
+                tracing::warn!(%error, "playback stream lost");
+                lost.store(true, Ordering::Relaxed);
+            }
+        },
+        None,
+    )?)
+}
+
+fn open_stream(
+    device: &cpal::Device,
+    shared: &Shared,
+    lost: &Arc<AtomicBool>,
+) -> Result<cpal::Stream> {
+    let config = device.default_output_config()?;
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => output::<f32>(device, &config, shared, lost, |s| s)?,
+        SampleFormat::I16 => {
+            output::<i16>(device, &config, shared, lost, |s| (s * 32767.0) as i16)?
+        }
+        SampleFormat::U16 => output::<u16>(device, &config, shared, lost, |s| {
+            (s * 32767.0 + 32768.0) as u16
+        })?,
+        other => return Err(anyhow!("unsupported playback sample format {other:?}")),
+    };
+    stream.play()?;
+    Ok(stream)
+}
+
+/// Keeps the speakers alive: a device that disappears is reopened, or replaced
+/// by the system default until the chosen one returns. Runs until `stop`.
+fn supervise(
+    wanted: &Option<String>,
+    shared: &Shared,
+    playing: &std::sync::Mutex<Option<String>>,
+    live: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    let set_playing = |name: Option<String>| {
+        live.store(name.is_some(), Ordering::Relaxed);
+        *playing.lock().unwrap_or_else(|p| p.into_inner()) = name;
+    };
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut open: Option<(cpal::Stream, String)> = None;
+    let mut seen = 0;
+    let mut seen_at = Instant::now();
+    let mut checked_at = Instant::now();
+    let mut retry_at = Instant::now();
+    // One warning per outage, not one per attempt.
+    let mut warned = false;
+    let mut ticks: u32 = 0;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some((_, name)) = &open {
+            let now = shared.frames.load(Ordering::Relaxed);
+            if now != seen {
+                (seen, seen_at) = (now, Instant::now());
+            }
+            // On a fallback device, switch back once the chosen one returns.
+            let back = wanted.as_ref().is_some_and(|wanted| wanted != name)
+                && checked_at.elapsed() > Duration::from_secs(2)
+                && {
+                    checked_at = Instant::now();
+                    pick_output(wanted.clone())
+                        .is_some_and(|d| &crate::devices::device_name(&d) != name)
+                };
+            if lost.load(Ordering::Relaxed) || seen_at.elapsed() > STALL || back {
+                tracing::warn!("playback interrupted, reopening");
+                open = None;
+                set_playing(None);
+                ticks = 0;
+            }
+        }
+        if open.is_none() && Instant::now() >= retry_at {
+            retry_at = Instant::now() + RETRY;
+            lost.store(false, Ordering::Relaxed);
+            let result = pick_output(wanted.clone())
+                .ok_or_else(|| anyhow!("no output device"))
+                .and_then(|device| {
+                    // Voice from before the interruption is stale.
+                    *shared.mixer.lock().unwrap_or_else(|p| p.into_inner()) = Mixer::new();
+                    let stream = open_stream(&device, shared, &lost)?;
+                    Ok((stream, crate::devices::device_name(&device)))
+                });
+            match result {
+                Ok((stream, name)) => {
+                    tracing::info!(device = %name, "playback started");
+                    set_playing(Some(name.clone()));
+                    (seen, seen_at) = (shared.frames.load(Ordering::Relaxed), Instant::now());
+                    warned = false;
+                    open = Some((stream, name));
+                }
+                Err(error) if !warned => {
+                    warned = true;
+                    tracing::warn!(%error, "cannot open the playback stream, retrying");
+                }
+                Err(_) => {}
+            }
+        }
+        // Shortly after the start, then every two seconds: the session shows
+        // up with the first buffer and moves with the device.
+        #[cfg(windows)]
+        if open.is_some() && ticks % 40 == 4 {
+            crate::session_name::name_own_sessions();
+        }
+        ticks = ticks.wrapping_add(1);
+        std::thread::sleep(TICK);
+    }
+    set_playing(None);
+}
+
+/// Open the speakers and keep them open. Received voice packets must be posted
+/// with [`Playback::enqueue`]. A machine without an output device is not an
+/// error: the thread keeps looking for one.
 pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playback> {
-    let output = pick_output(device).ok_or_else(|| anyhow!("no output device"))?;
-    let device_name = crate::devices::device_name(&output);
-    let supported = output.default_output_config()?;
-    let channels = supported.channels() as usize;
-    let sample_rate = supported.sample_rate();
-    let sample_format = supported.sample_format();
-    let stream_config = supported.config();
-
     let stop = Arc::new(AtomicBool::new(false));
-    let frames = Arc::new(AtomicU64::new(0));
-    let dropped = Arc::new(AtomicU64::new(0));
     let (packets, packet_rx) = sync_channel::<(u16, InAudioBuf)>(128);
-    let volumes: Volumes = Default::default();
-    let cues: Cues = Default::default();
-    let cues_thread = cues.clone();
-    let mixer = Arc::new(std::sync::Mutex::new(Mixer::new()));
-    let mixer_thread = mixer.clone();
-    let volumes_thread = volumes.clone();
+    let shared = Shared {
+        mixer: Arc::new(std::sync::Mutex::new(Mixer::new())),
+        volumes: Default::default(),
+        frames: Default::default(),
+        monitor,
+        cues: Default::default(),
+    };
+    let playing: Arc<std::sync::Mutex<Option<String>>> = Default::default();
 
-    let (stop_thread, frames_thread, dropped_thread) =
-        (stop.clone(), frames.clone(), dropped.clone());
-    let device_for_thread = device_name.clone();
-
+    let (thread_shared, thread_stop) = (shared.clone(), stop.clone());
+    let (thread_playing, wanted) = (playing.clone(), device.clone());
     let thread = std::thread::Builder::new()
         .name("ts6-playback".into())
         .spawn(move || {
-            let mixer = mixer_thread;
-
-            // Pump: move queued packets into the jitter buffer. Runs on this thread,
-            // so the decoder and its queues never leave it.
-            let pump_mixer = mixer.clone();
-            let pump_stop = stop_thread.clone();
-            let pump_dropped = dropped_thread.clone();
+            // Pump: move queued packets into the jitter buffer. Without a
+            // device nothing drains that buffer, so they are discarded.
+            let live = Arc::new(AtomicBool::new(false));
+            let (pump_live, pump_stop) = (live.clone(), thread_stop.clone());
+            let pump_mixer = thread_shared.mixer.clone();
             let pump = std::thread::Builder::new()
                 .name("ts6-playback-pump".into())
                 .spawn(move || {
                     while !pump_stop.load(Ordering::Relaxed) {
-                        match packet_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                        match packet_rx.recv_timeout(TICK) {
+                            Ok(_) if !pump_live.load(Ordering::Relaxed) => {}
                             Ok((from, packet)) => {
                                 let mut mixer = pump_mixer
                                     .lock()
@@ -309,106 +468,23 @@ pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playba
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
-                    let _ = pump_dropped;
                 });
-
-            let on_error = |error| tracing::error!(%error, "playback stream error");
-
-            let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let mut renderer = Renderer::new(sample_rate, mixer.clone(), volumes_thread.clone(), frames_thread.clone(), monitor.clone(), cues_thread.clone());
-                    output.build_output_stream(
-                        stream_config,
-                        move |data: &mut [f32], _| renderer.fill(data, channels),
-                        on_error,
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let mut renderer = Renderer::new(sample_rate, mixer.clone(), volumes_thread.clone(), frames_thread.clone(), monitor.clone(), cues_thread.clone());
-                    let mut scratch: Vec<f32> = vec![0.0; 8192];
-                    output.build_output_stream::<i16, _, _>(
-                        stream_config,
-                        move |data: &mut [i16], _| {
-                            if scratch.len() < data.len() {
-                                scratch.resize(data.len(), 0.0);
-                            }
-                            let slice = &mut scratch[..data.len()];
-                            renderer.fill(slice, channels);
-                            for (dst, src) in data.iter_mut().zip(slice.iter()) {
-                                *dst = (*src * 32767.0) as i16;
-                            }
-                        },
-                        on_error,
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let mut renderer = Renderer::new(sample_rate, mixer.clone(), volumes_thread.clone(), frames_thread.clone(), monitor.clone(), cues_thread.clone());
-                    let mut scratch: Vec<f32> = vec![0.0; 8192];
-                    output.build_output_stream::<u16, _, _>(
-                        stream_config,
-                        move |data: &mut [u16], _| {
-                            if scratch.len() < data.len() {
-                                scratch.resize(data.len(), 0.0);
-                            }
-                            let slice = &mut scratch[..data.len()];
-                            renderer.fill(slice, channels);
-                            for (dst, src) in data.iter_mut().zip(slice.iter()) {
-                                *dst = (*src * 32767.0 + 32768.0) as u16;
-                            }
-                        },
-                        on_error,
-                        None,
-                    )
-                }
-                other => {
-                    tracing::error!(?other, "unsupported playback sample format");
-                    return;
-                }
-            };
-
-            let stream = match stream {
-                Ok(stream) => stream,
-                Err(error) => {
-                    tracing::error!(%error, device = %device_for_thread, "cannot open the playback stream");
-                    return;
-                }
-            };
-            if let Err(error) = stream.play() {
-                tracing::error!(%error, "cannot start playback");
-                return;
-            }
-            tracing::info!(device = %device_for_thread, sample_rate, channels, ?sample_format, "playback started");
-
-            let mut ticks: u32 = 0;
-            while !stop_thread.load(Ordering::Relaxed) {
-                // Shortly after the start, then every two seconds: the session
-                // shows up with the first buffer and moves with the device.
-                #[cfg(windows)]
-                if ticks % 40 == 4 {
-                    crate::session_name::name_own_sessions();
-                }
-                ticks = ticks.wrapping_add(1);
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            drop(stream);
+            supervise(&wanted, &thread_shared, &thread_playing, &live, &thread_stop);
             if let Ok(pump) = pump {
                 let _ = pump.join();
             }
         })?;
 
     Ok(Playback {
-        device_name,
-        sample_rate,
-        channels: channels as u16,
+        wanted: device,
+        device: playing,
         packets,
-        volumes,
-        cues,
-        mixer,
-        dropped,
+        volumes: shared.volumes,
+        cues: shared.cues,
+        mixer: shared.mixer,
+        dropped: Default::default(),
         stop,
-        frames,
+        frames: shared.frames,
         thread: Some(thread),
     })
 }

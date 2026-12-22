@@ -76,9 +76,11 @@ const COMMAND_QUEUE: usize = 1 + peer::MAX_REMOTE_CANDIDATES + 1;
 
 /// One WebRTC viewer on its own thread with its own runtime, so the session
 /// loop never awaits WebRTC work. Its picture and sound go to its slot.
+/// Dropping it closes the queue, which ends the loop; the thread then closes
+/// its peer alone, because that can take seconds and the session loop carries
+/// the voice.
 pub struct StreamWorker {
-    commands: Option<tokio::sync::mpsc::Sender<WorkerCommand>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    commands: tokio::sync::mpsc::Sender<WorkerCommand>,
 }
 
 impl StreamWorker {
@@ -87,7 +89,7 @@ impl StreamWorker {
         slot: usize,
     ) -> std::io::Result<Self> {
         let (commands, queue) = tokio::sync::mpsc::channel(COMMAND_QUEUE);
-        let thread = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name(format!("stream-viewer-{slot}"))
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
@@ -98,28 +100,12 @@ impl StreamWorker {
                     Err(error) => tracing::warn!(%error, "stream viewer runtime failed"),
                 }
             })?;
-        Ok(Self {
-            commands: Some(commands),
-            thread: Some(thread),
-        })
+        Ok(Self { commands })
     }
 
     /// Queues a command; gives it back when the queue is full.
     pub fn send(&self, command: WorkerCommand) -> Result<(), WorkerCommand> {
-        match &self.commands {
-            Some(commands) => commands.try_send(command).map_err(|e| e.into_inner()),
-            None => Err(command),
-        }
-    }
-}
-
-impl Drop for StreamWorker {
-    fn drop(&mut self) {
-        // Closing the queue ends the loop, which closes the peer.
-        self.commands = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.commands.try_send(command).map_err(|e| e.into_inner())
     }
 }
 

@@ -282,6 +282,8 @@ async fn ws_session(socket: WebSocket, app: App) {
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "ui fell behind on events");
+                    // Replaces what was dropped with the current state.
+                    let _ = app.commands.try_send(Command::Refresh);
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
             },
@@ -534,6 +536,7 @@ async fn session_task(
     loop {
         let mut pending: Option<Command> = None;
         let mut lost = false;
+        let mut dropped = false;
 
         match session.as_mut() {
             Some(active) => {
@@ -608,18 +611,9 @@ async fn session_task(
                         Item::FileUpload { handle, stream } => {
                             media.on_upload(handle, stream, &internal)
                         }
-                        Item::FileFailed { handle, error } => match media.on_failed(handle, &error)
-                        {
-                            media::Failed::Avatar(text) => log(&events, "warn", text),
-                            media::Failed::Attachment {
-                                request_id,
-                                refusal,
-                            } => publish_chat_result(&events, request_id, Some(refusal)),
-                            media::Failed::ChatFile { channel, path } => {
-                                publish_chat_file(&events, channel, path, None)
-                            }
-                            media::Failed::Unknown => {}
-                        },
+                        Item::FileFailed { handle, error } => {
+                            transfer_failed(&mut media, handle, &error, &events)
+                        }
                         Item::Audio(packet) => {
                             audio_items += 1;
                             if audio_items <= 3 || audio_items.is_multiple_of(100) {
@@ -720,7 +714,15 @@ async fn session_task(
                                 );
                             }
                         }
-                        Item::Reconnecting => log(&events, "warn", "reconnecting..."),
+                        // The library would now retry on its own, out of sight, and
+                        // come back as a new client with the mute switches open and
+                        // our streams gone. End the session instead: the frontend
+                        // shows it, reconnects and restores the channel, and the
+                        // new session sends the mute switches again.
+                        Item::Reconnecting => {
+                            lost = true;
+                            dropped = true;
+                        }
                         Item::IdentityLevel(level) => {
                             tracing::debug!(level, "identity level increasing")
                         }
@@ -738,6 +740,7 @@ async fn session_task(
             let reason = session
                 .as_ref()
                 .and_then(|active| active.end_reason())
+                .or(dropped.then_some("the connection was lost"))
                 .map(|why| format!("connection closed: {why}"))
                 .unwrap_or_else(|| "connection closed".to_string());
             protocol::publish(
@@ -895,7 +898,8 @@ async fn session_task(
         }
         if let Some(command) = pending {
             // A new or ended session: the next snapshot is our own join.
-            if matches!(command, Command::Connect { .. } | Command::Disconnect) {
+            let replaced = matches!(command, Command::Connect { .. } | Command::Disconnect);
+            if replaced {
                 members = None;
             }
             apply_command(
@@ -909,7 +913,7 @@ async fn session_task(
             )
             .await;
             // A disconnect (or a new connection) ends any watched stream.
-            if session.is_none() {
+            if replaced || session.is_none() {
                 streams.reset();
                 viewers = Viewers::default();
                 share.reset();
@@ -922,6 +926,9 @@ async fn session_task(
         let expired = streams.tick(std::time::Instant::now());
         if !expired.is_empty() {
             stream_actions(expired, session.as_mut(), &mut viewers, &events, &internal);
+        }
+        for handle in media.expired(std::time::Instant::now()) {
+            transfer_failed(&mut media, handle, "timed out", &events);
         }
         let expired = share.tick(std::time::Instant::now());
         if !expired.is_empty() {
@@ -937,6 +944,24 @@ async fn session_task(
             publish_audio(&mut engine, &events, tx_frames, own);
             engine.mark_published();
         }
+    }
+}
+
+/// Tells the frontend about a transfer the server refused or never opened.
+fn transfer_failed(
+    media: &mut media::Media,
+    handle: u16,
+    error: &str,
+    events: &broadcast::Sender<String>,
+) {
+    match media.on_failed(handle, error) {
+        media::Failed::Avatar(text) => log(events, "warn", text),
+        media::Failed::Attachment {
+            request_id,
+            refusal,
+        } => publish_chat_result(events, request_id, Some(refusal)),
+        media::Failed::ChatFile { channel, path } => publish_chat_file(events, channel, path, None),
+        media::Failed::Unknown => {}
     }
 }
 

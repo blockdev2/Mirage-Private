@@ -42,7 +42,7 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Rust formatting
         working-directory: client
-        run: cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-desktop -- --check
+        run: cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-stream -p ts6-capture -p ts6-desktop -- --check
       - name: Rust lint
         working-directory: client
         run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings

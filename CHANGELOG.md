@@ -4,6 +4,24 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Minimized, Mirage keeps working**: it reconnects by itself, sounds private
+  messages and goes away when you leave.
+- **After a short connection loss** Mirage reconnects properly, still muted or
+  deafened for the others, instead of dropping the call or showing old streams.
+- **Sound comes back** when the headset is unplugged and plugged in again, and
+  choosing another output works during a call.
+- **Permission values** changed by dragging or typing are now saved.
+- **Two streams**: the second one's window stays open while the first is in
+  fullscreen.
+- **Files in the chat** are saved on the first try, and one that failed to load
+  can be tried again.
+- Closing a stream no longer makes the voice stutter.
+- Muting in the middle of a sentence no longer leaves you shown as talking.
+- Your profiles are never overwritten when their file could not be read.
+- Monitoring a server through WebQuery survives a network failure.
+
+## 0.2.12
+
 - **Update checks no longer fail with error 403.** They use the release's
   download links, which GitHub does not count against its hourly limit.
 

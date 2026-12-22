@@ -8,9 +8,9 @@ An independent, experimental TeamSpeak 6 client with a native Rust desktop front
 
 Implemented: TS3-compatible UDP session establishment, channel/client snapshots, correlated commands, Opus voice, capture/playback, Windows global push-to-talk, and a local WebSocket UI bridge.
 
-The native frontend is an eframe/egui desktop application. The React/Vite browser frontend remains available for browser-based development with the standalone bridge. Neither frontend is distributed through a packaged installer or release. Previous local experiments used TeamSpeak Server **6.0.0-beta13.1**; their results are summarized in [verification](docs/verification.md) and do not establish compatibility with every TS6 server release.
+The native frontend is an eframe/egui desktop application. The React/Vite browser frontend remains available for browser-based development with the standalone bridge. The native frontend is released as a Windows installer (see [download and install](#download-and-install)); the browser frontend is built from source. Previous local experiments used TeamSpeak Server **6.0.0-beta13.1**; their results are summarized in [verification](docs/verification.md) and do not establish compatibility with every TS6 server release.
 
-Both frontends implement current-channel text chat through the bridge. Browser send/receive and reload recovery were verified against a local beta13.1 server; native rendering and interaction remain to be manually validated. Direct-client messages are verified through the CLI but have no dedicated frontend conversation view. The native frontend also sends photos, animated GIFs and files (up to 5 MB) through the channel's classic file transfer, with `:shortcode:` emoji; the bridge path was verified end to end on a loopback server, while the rendered native window was not exercised and default servers deny guest uploads. See [channel chat](docs/channel-chat.md). Matrix chat integration, S3 file integration, and acoustic echo cancellation are not implemented. RNNoise noise suppression is present in the capture pipeline, but real microphone quality, long-running stability, and non-Windows operation remain unverified. The synthetic CLI tone-rate defect was corrected in a loopback retest; sustained voice and late-join behavior still need broader validation.
+Both frontends implement current-channel text chat through the bridge. Browser send/receive and reload recovery were verified against a local beta13.1 server; native rendering and interaction remain to be manually validated. The native frontend also has private and server-wide conversations; the browser frontend does not. The native frontend also sends photos, animated GIFs and files (up to 5 MB) through the channel's classic file transfer, with `:shortcode:` emoji; the bridge path was verified end to end on a loopback server, while the rendered native window was not exercised and default servers deny guest uploads. See [channel chat](docs/channel-chat.md). Matrix chat integration, S3 file integration, and acoustic echo cancellation are not implemented. RNNoise noise suppression is present in the capture pipeline, but real microphone quality, long-running stability, and non-Windows operation remain unverified. The synthetic CLI tone-rate defect was corrected in a loopback retest; sustained voice and late-join behavior still need broader validation.
 
 **Experimental software:** the RustCrypto advisory identified in the historical audit has been addressed by a dependency migration. Publication uses a clean source import; unsafe local historical commits are excluded. Private security reporting and production readiness still require follow-up. See [publication verification](docs/PUBLICATION.md) and the [historical audit](docs/AUDIT.md).
 
@@ -61,7 +61,7 @@ user, no administrator prompt) from the project's public GitHub releases page.
 Once installed, Mirage checks that page for a newer version a few seconds after
 it opens (switch this off in Ajustes → Atualizações) and updates itself from
 there; a portable copy cannot. How releases are produced and where they must
-live is in [releasing](docs/RELEASING.md). Releases up to 0.0.4 are published; screen sharing is not in a release yet.
+live is in [releasing](docs/RELEASING.md).
 
 The `Build client` workflow compiles the native Windows client. Every run
 uploads `Mirage-windows-x64.zip` (with a `.sha256` file) and the installer
@@ -80,7 +80,7 @@ window (own bridge port, profiles and identity, stored under
 python scripts/check_repository.py
 cd client
 ./scripts/build.ps1 test --locked --workspace
-cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-desktop -- --check
+cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-stream -p ts6-capture -p ts6-desktop -- --check
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 ```
 

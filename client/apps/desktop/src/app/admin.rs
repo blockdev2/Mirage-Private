@@ -465,8 +465,56 @@ pub(super) struct Panel {
     filter: String,
     new_name: String,
     new_value: i32,
+    /// The number being changed in the list, until it is sent.
+    edit: Option<NumberEdit>,
     /// A dialog the window asked for; moved to `Admin::dialog` each frame.
     ask: Option<AdminDialog>,
+}
+
+/// A permission's number while it is dragged or typed. The list is drawn from
+/// the server's rows every frame, so the change has to be kept apart.
+struct NumberEdit {
+    group: u64,
+    permission: String,
+    value: i32,
+}
+
+/// The number of one permission; returns the new one when the change is done
+/// (the drag released, or the field left without Escape).
+fn permission_number(
+    ui: &mut egui::Ui,
+    edit: &mut Option<NumberEdit>,
+    (group, permission): (u64, &str),
+    stored: i32,
+    max: i32,
+) -> Option<i32> {
+    let mine = |e: &NumberEdit| e.group == group && e.permission == permission;
+    let mut value = edit
+        .as_ref()
+        .filter(|e| mine(e))
+        .map_or(stored, |e| e.value);
+    let response = ui
+        .push_id((group, permission), |ui| {
+            ui.add(
+                egui::DragValue::new(&mut value)
+                    .range(i32::MIN..=max)
+                    .clamp_existing_to_range(false),
+            )
+        })
+        .inner;
+    if response.changed() {
+        *edit = Some(NumberEdit {
+            group,
+            permission: permission.to_owned(),
+            value,
+        });
+    }
+    if !(response.drag_stopped() || response.lost_focus()) {
+        return None;
+    }
+    let done = edit.take_if(|e| mine(e))?.value;
+    let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    (done != stored && !cancelled).then_some(done)
 }
 
 struct Toast {
@@ -1105,6 +1153,7 @@ impl App {
             filter: String::new(),
             new_name: String::new(),
             new_value: 1,
+            edit: None,
             ask: None,
         });
         if !self.admin.catalog_asked {
@@ -2137,18 +2186,17 @@ impl App {
                                     if let Some(about) = self.admin.descriptions.get(&name) {
                                         label.on_hover_text(about);
                                     }
-                                    if let (true, Some(mut number)) = (can_edit, parsed) {
+                                    if let (true, Some(number)) = (can_edit, parsed) {
                                         if name.starts_with("b_") {
                                             let mut on = number != 0;
                                             if ui.checkbox(&mut on, "").changed() {
-                                                number = i32::from(on);
                                                 self.plan_permission_write(
                                                     requests,
                                                     PermissionWrite {
                                                         kind,
                                                         group,
                                                         permission: name.clone(),
-                                                        value: number,
+                                                        value: i32::from(on),
                                                         negated,
                                                         skip,
                                                         remove: false,
@@ -2158,15 +2206,14 @@ impl App {
                                                 );
                                             }
                                         } else {
-                                            let before = number;
-                                            let response = ui.add(
-                                                egui::DragValue::new(&mut number)
-                                                    .range(i32::MIN..=max_value),
+                                            let done = permission_number(
+                                                ui,
+                                                &mut panel.edit,
+                                                (group, &name),
+                                                number,
+                                                max_value,
                                             );
-                                            if number != before
-                                                && (response.drag_stopped()
-                                                    || response.lost_focus())
-                                            {
+                                            if let Some(number) = done {
                                                 self.plan_permission_write(
                                                     requests,
                                                     PermissionWrite {
@@ -2454,6 +2501,94 @@ fn buttons(ui: &mut egui::Ui, t: &Strings, confirm: &str, tone: Tone, keep: &mut
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws one number the way the list does, re-reading the stored value
+    /// every frame, and returns what it would send.
+    fn edited(steps: impl Fn(egui::Pos2) -> Vec<Vec<egui::Event>>) -> Option<i32> {
+        let ctx = egui::Context::default();
+        let mut edit = None;
+        let mut sent = None;
+        let mut rect = egui::Rect::NOTHING;
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let drawn = ui.scope(|ui| {
+                    permission_number(ui, &mut edit, (6, "i_client_kick_power"), 50, 100)
+                });
+                rect = drawn.response.rect;
+                sent = drawn.inner.or(sent);
+            });
+            output.textures_delta.clear();
+            rect.center()
+        };
+        frame(vec![]);
+        let center = frame(vec![]);
+        for events in steps(center) {
+            frame(events);
+        }
+        frame(vec![]);
+        frame(vec![]);
+        sent
+    }
+
+    fn mouse(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn dragging_a_permission_number_sends_it() {
+        let sent = edited(|at| {
+            let mut steps = vec![vec![egui::Event::PointerMoved(at)], vec![mouse(at, true)]];
+            steps.extend((1..=10).map(|i| {
+                vec![egui::Event::PointerMoved(
+                    at + egui::vec2(3.0 * i as f32, 0.0),
+                )]
+            }));
+            steps.push(vec![mouse(at + egui::vec2(30.0, 0.0), false)]);
+            steps
+        });
+        assert!(sent.is_some_and(|value| value > 50), "{sent:?}");
+    }
+
+    #[test]
+    fn typing_a_permission_number_sends_it_and_escape_does_not() {
+        let typed = |last: egui::Key| {
+            edited(|at| {
+                vec![
+                    vec![egui::Event::PointerMoved(at)],
+                    vec![mouse(at, true)],
+                    vec![mouse(at, false)],
+                    vec![],
+                    vec![egui::Event::Text("7".into())],
+                    vec![egui::Event::Text("5".into())],
+                    vec![egui::Event::Key {
+                        key: last,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                ]
+            })
+        };
+        assert_eq!(typed(egui::Key::Enter), Some(75));
+        assert_eq!(typed(egui::Key::Escape), None);
+    }
 
     #[test]
     fn the_missing_permission_is_read_from_a_refusal() {

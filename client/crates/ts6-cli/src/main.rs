@@ -665,10 +665,7 @@ async fn audio_call(session: &mut Session, opts: &Opts, seconds: u64) -> Result<
     // Playback is optional: a machine may have no output device.
     let playback = match ts6_audio::start_playback(opts.output_device.clone(), Default::default()) {
         Ok(playback) => {
-            println!(
-                "playback: {} ({} ch @ {} Hz)",
-                playback.device_name, playback.channels, playback.sample_rate
-            );
+            println!("playback: starting");
             Some(playback)
         }
         Err(error) => {

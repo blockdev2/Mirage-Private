@@ -266,6 +266,8 @@ pub struct App {
     image_viewer: Option<ImageViewer>,
     /// Chat attachments by (channel, server path): fetched once, then shown.
     chat_files: HashMap<(String, String), ChatFile>,
+    /// Attachments to copy to these places as soon as they have arrived.
+    file_saves: Vec<((String, String), std::path::PathBuf)>,
     /// Attachment sends waiting for their `chat_result`, by request id.
     pending_attachments: HashMap<String, String>,
     /// Files picked or pasted, waiting in the composer for a caption.
@@ -449,6 +451,7 @@ impl App {
             channel_chat: false,
             next_chat_request: 0,
             chat_files: HashMap::new(),
+            file_saves: Vec::new(),
             pending_attachments: HashMap::new(),
             staged: Vec::new(),
             staged_previews: HashMap::new(),
@@ -605,6 +608,13 @@ impl App {
                     self.media_avatars.clear();
                     self.server_icon = None;
                     self.media_textures.clear();
+                    // No answer will come for these any more, and a waiting
+                    // file must not go out on the next server.
+                    self.chat_files
+                        .retain(|_, state| matches!(state, ChatFile::Ready { .. }));
+                    self.file_saves.clear();
+                    self.pending_attachments.clear();
+                    self.upload_queue.clear();
                     self.chat.clear();
                     self.session_address = None;
                     self.chat_notice = None;
@@ -809,7 +819,19 @@ impl App {
                     },
                     None => ChatFile::Unavailable,
                 };
-                self.chat_files.insert((channel, path), state);
+                let key = (channel, path);
+                let (due, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.file_saves)
+                    .into_iter()
+                    .partition(|(wanted, _)| *wanted == key);
+                self.file_saves = waiting;
+                for (_, target) in due {
+                    let saved = match &state {
+                        ChatFile::Ready { file, .. } => std::fs::copy(file, target).is_ok(),
+                        _ => false,
+                    };
+                    self.chat_notice = (!saved).then_some(self.t.chat_file_unsaved);
+                }
+                self.chat_files.insert(key, state);
             }
             BridgeEvent::Media {
                 avatars,
@@ -1047,12 +1069,13 @@ impl eframe::App for App {
         raw_input.events.append(&mut self.dev_events);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    /// Everything that must go on without a visible window. While Mirage is
+    /// minimized eframe calls this and never `ui`, so handling events,
+    /// reconnecting or going away must not live there. Nothing may be drawn
+    /// here.
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.drain_events();
-        let ctx = ui.ctx().clone();
-        self.tray(&ctx, frame);
-        #[cfg(debug_assertions)]
-        self.dev_step(&ctx);
+        self.tray(ctx, frame);
         if self.is_connecting() {
             // Re-enables the button when the wait times out.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1071,6 +1094,23 @@ impl eframe::App for App {
             // Marks a message as unconfirmed the moment its wait runs out.
             ctx.request_repaint_after(wait + Duration::from_millis(50));
         }
+        // Uploads go one by one so they post in the order they were added.
+        if self.pending_attachments.is_empty() {
+            if let Some(file) = self.upload_queue.pop_front() {
+                self.attach_file(file);
+            }
+        }
+        self.update_housekeeping(ctx);
+        self.dm_alert(ctx);
+        self.reconnect_tick(ctx);
+        self.idle_tick(ctx);
+        self.whisper_sync();
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        #[cfg(debug_assertions)]
+        self.dev_step(&ctx);
         if self.show_settings {
             // Keeps the microphone level meter live.
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -1090,6 +1130,9 @@ impl eframe::App for App {
                     self.stream_stage(ui, stage, client);
                 });
             self.dialogs(&ctx);
+            // The other stream may be in a window of its own.
+            self.stream_popout(&ctx);
+            self.dm_toast(&ctx);
             return;
         }
 
@@ -1143,23 +1186,13 @@ impl eframe::App for App {
         self.ensure_profile_dialog();
         self.dialogs(&ctx);
         self.cached_chat_window(&ctx);
-        self.update_housekeeping(&ctx);
         self.settings_window(&ctx);
         self.image_viewer_window(&ctx);
         self.share_picker_window(&ctx);
         self.stream_popout(&ctx);
-        // Uploads go one by one so they post in the order they were added.
-        if self.pending_attachments.is_empty() {
-            if let Some(file) = self.upload_queue.pop_front() {
-                self.attach_file(file);
-            }
-        }
         self.connection_window(&ctx);
         self.admin_ui(&ctx);
         self.dm_toast(&ctx);
-        self.reconnect_tick(&ctx);
-        self.idle_tick(&ctx);
-        self.whisper_sync();
     }
 }
 
@@ -1692,25 +1725,44 @@ impl App {
         }
     }
 
-    /// "Mensagem privada de X" with a button to answer, for a few seconds. A
-    /// window that is not in front also asks for attention on the taskbar.
+    /// Sounds a new private message; a window that is not in front also asks
+    /// for attention on the taskbar.
+    fn dm_alert(&mut self, ctx: &egui::Context) {
+        let Some(notice) = self.dm_notice.as_mut() else {
+            return;
+        };
+        // While hidden, only `viewport` tells the current window state.
+        let (focused, minimized) = ctx.input(|i| {
+            let window = i.viewport();
+            (
+                window.focused.unwrap_or(i.focused),
+                window.minimized == Some(true),
+            )
+        });
+        if minimized {
+            // Its few seconds on screen start once the window is back.
+            notice.at = Instant::now();
+        }
+        if !notice.alerted {
+            notice.alerted = true;
+            beep();
+            if !focused || minimized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+    }
+
+    /// "Mensagem privada de X" with a button to answer, for a few seconds.
     fn dm_toast(&mut self, ctx: &egui::Context) {
         let t = self.t;
-        let Some(notice) = self.dm_notice.as_mut() else {
+        let Some(notice) = self.dm_notice.as_ref() else {
             return;
         };
         if notice.at.elapsed() > DM_TOAST {
             self.dm_notice = None;
             return;
-        }
-        if !notice.alerted {
-            notice.alerted = true;
-            beep();
-            if !ctx.input(|i| i.focused) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
         }
         ctx.request_repaint_after(Duration::from_millis(500));
         let (peer, name) = (notice.peer, notice.name.clone());
@@ -2887,6 +2939,23 @@ impl App {
         ChatFile::Loading
     }
 
+    /// Saves an attachment to `target`, once it has arrived if it must be
+    /// fetched first. A fetch that failed before is tried again.
+    fn save_chat_file(&mut self, channel: u64, path: String, target: std::path::PathBuf) {
+        let key = (channel.to_string(), path);
+        if matches!(self.chat_files.get(&key), Some(ChatFile::Unavailable)) {
+            self.chat_files.remove(&key);
+        }
+        match self.chat_file(channel, key.1.clone()) {
+            ChatFile::Ready { file, .. } => {
+                if std::fs::copy(&file, &target).is_err() {
+                    self.chat_notice = Some(self.t.chat_file_unsaved);
+                }
+            }
+            _ => self.file_saves.push((key, target)),
+        }
+    }
+
     /// Writes the delivered conversations to disk when they changed.
     fn keep_chat(&mut self) {
         let Some(address) = self.session_address.clone() else {
@@ -3116,11 +3185,18 @@ impl App {
                         );
                     }
                     _ => {
-                        ui.label(
-                            RichText::new(t.chat_attachment_unavailable)
-                                .small()
-                                .color(theme::TEXT_3),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(t.chat_attachment_unavailable)
+                                    .small()
+                                    .color(theme::TEXT_3),
+                            );
+                            if ui.small_button(t.chat_attachment_retry).clicked() {
+                                // The next frame asks for it again.
+                                self.chat_files
+                                    .remove(&(file.channel_id.to_string(), file.path()));
+                            }
+                        });
                     }
                 },
                 Segment::File(file) => {
@@ -3138,14 +3214,7 @@ impl App {
                             .set_file_name(file.name.as_str())
                             .save_file();
                         if let Some(target) = target {
-                            match self.chat_file(file.channel_id, file.path()) {
-                                ChatFile::Ready { file: cached, .. } => {
-                                    if std::fs::copy(&cached, &target).is_err() {
-                                        self.chat_notice = Some(t.chat_attachment_unavailable);
-                                    }
-                                }
-                                _ => self.chat_notice = Some(t.chat_attachment_loading),
-                            }
+                            self.save_chat_file(file.channel_id, file.path(), target);
                         }
                     }
                 }
