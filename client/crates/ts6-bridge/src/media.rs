@@ -74,6 +74,8 @@ pub struct Media {
     chat_uploads: HashMap<u16, PendingAttachment>,
     /// Chat attachment downloads in flight: (channel, server path, cache file).
     chat_downloads: HashMap<u16, (u64, String, PathBuf)>,
+    /// When each transfer was asked for; the server may never answer.
+    asked: HashMap<u16, Instant>,
 }
 
 /// An outgoing chat attachment between the upload request and the message.
@@ -134,6 +136,7 @@ impl Media {
             uploads: HashMap::new(),
             chat_uploads: HashMap::new(),
             chat_downloads: HashMap::new(),
+            asked: HashMap::new(),
         }
     }
 
@@ -146,6 +149,22 @@ impl Media {
         self.uploads.clear();
         self.chat_uploads.clear();
         self.chat_downloads.clear();
+        self.asked.clear();
+    }
+
+    /// Transfers the server neither opened nor refused in time. Pass each to
+    /// `on_failed`; one that was answered meanwhile is unknown there.
+    pub fn expired(&mut self, now: Instant) -> Vec<u16> {
+        let late: Vec<u16> = self
+            .asked
+            .iter()
+            .filter(|(_, at)| now.saturating_duration_since(**at) >= TRANSFER_TIMEOUT)
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in &late {
+            self.asked.remove(handle);
+        }
+        late
     }
 
     pub fn avatars(&self) -> HashMap<String, String> {
@@ -261,6 +280,7 @@ impl Media {
             match session.request_download(&remote) {
                 Ok(handle) => {
                     self.in_flight.insert(handle, target);
+                    self.asked.insert(handle, now);
                 }
                 Err(error) => tracing::debug!(%error, "download request failed"),
             }
@@ -368,6 +388,7 @@ impl Media {
         let flag = avatar_flag(&bytes);
         let handle = session.request_upload("/avatar", bytes.len() as u64)?;
         self.uploads.insert(handle, (bytes, flag));
+        self.asked.insert(handle, Instant::now());
         Ok(())
     }
 
@@ -412,6 +433,7 @@ impl Media {
             .map_or(0, |elapsed| elapsed.as_secs());
         let message = attachments::compose(kind, &target, &server, now);
         let handle = session.request_channel_upload(channel, &target.path(), size)?;
+        self.asked.insert(handle, Instant::now());
         self.chat_uploads.insert(
             handle,
             PendingAttachment {
@@ -459,6 +481,7 @@ impl Media {
             let handle = session.request_channel_download(file.channel_id, &path)?;
             self.chat_downloads
                 .insert(handle, (file.channel_id, path, cache));
+            self.asked.insert(handle, Instant::now());
         }
         Ok(None)
     }

@@ -172,6 +172,15 @@ fn query_endpoint(input: &str) -> Option<Url> {
     Some(url)
 }
 
+/// Why a query gave nothing.
+#[derive(Debug, PartialEq, Eq)]
+enum QueryFailure {
+    /// The network or the server had a problem that may pass.
+    Passing,
+    /// A refusal or an answer that makes no sense: asking again will not help.
+    Final,
+}
+
 async fn query_loop(
     endpoint: Url,
     key: Option<reqwest::header::HeaderValue>,
@@ -191,11 +200,10 @@ async fn query_loop(
     loop {
         interval.tick().await;
         match query_snapshot(&client, &endpoint, key.as_ref(), &name).await {
-            Some(snapshot) => publish(Presence::Live(Arc::new(snapshot))),
-            None => {
-                // Stop on failure; do not keep retrying invalid credentials or permissions.
-                return;
-            }
+            Ok(snapshot) => publish(Presence::Live(Arc::new(snapshot))),
+            Err(QueryFailure::Passing) => publish(Presence::Unavailable),
+            // Do not keep retrying invalid credentials or permissions.
+            Err(QueryFailure::Final) => return,
         }
     }
 }
@@ -205,10 +213,10 @@ async fn query_snapshot(
     endpoint: &Url,
     key: Option<&reqwest::header::HeaderValue>,
     name: &str,
-) -> Option<Snapshot> {
+) -> Result<Snapshot, QueryFailure> {
     let channels = query_list(client, endpoint, "channellist", key).await?;
     let clients = query_list(client, endpoint, "clientlist", key).await?;
-    project_query_snapshot(name, channels, clients)
+    project_query_snapshot(name, channels, clients).ok_or(QueryFailure::Final)
 }
 
 #[derive(Deserialize)]
@@ -228,24 +236,32 @@ async fn query_list(
     endpoint: &Url,
     command: &str,
     key: Option<&reqwest::header::HeaderValue>,
-) -> Option<Vec<serde_json::Value>> {
-    let mut request = client.get(endpoint.join(command).ok()?);
+) -> Result<Vec<serde_json::Value>, QueryFailure> {
+    use QueryFailure::{Final, Passing};
+    let mut request = client.get(endpoint.join(command).map_err(|_| Final)?);
     if let Some(key) = key {
         request = request.header("x-api-key", key);
     }
-    let mut reply = request.send().await.ok()?;
-    if !reply.status().is_success() {
-        return None;
+    let mut reply = request.send().await.map_err(|_| Passing)?;
+    let status = reply.status();
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(Passing);
+    }
+    if !status.is_success() {
+        return Err(Final);
     }
     let mut body = Vec::new();
-    while let Some(part) = reply.chunk().await.ok()? {
+    while let Some(part) = reply.chunk().await.map_err(|_| Passing)? {
         if part.len() > MAX_QUERY_BYTES - body.len() {
-            return None;
+            return Err(Final);
         }
         body.extend_from_slice(&part);
     }
-    let reply: QueryReply = serde_json::from_slice(&body).ok()?;
-    (reply.status.code == 0).then(|| reply.body.unwrap_or_default())
+    let reply: QueryReply = serde_json::from_slice(&body).map_err(|_| Final)?;
+    if reply.status.code != 0 {
+        return Err(Final);
+    }
+    Ok(reply.body.unwrap_or_default())
 }
 
 fn numeric(value: &serde_json::Value, field: &str) -> Option<u64> {
@@ -476,6 +492,37 @@ mod tests {
         assert_eq!(snapshot.channels[0].id, 5);
         assert_eq!(snapshot.channels[0].clients, 1);
         assert_eq!(snapshot.clients[0].channel_id, 5);
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_ends_the_monitoring() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint = query_endpoint(&format!("http://{address}/1/")).unwrap();
+        let server = std::thread::spawn(move || {
+            for status in ["503 Busy", "401 Unauthorized"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0; 2048]);
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for expected in [
+            QueryFailure::Passing,
+            QueryFailure::Final,
+            // Nobody listens any more.
+            QueryFailure::Passing,
+        ] {
+            let result = query_list(&client, &endpoint, "channellist", None).await;
+            assert_eq!(result.unwrap_err(), expected);
+        }
+        server.join().unwrap();
     }
 
     #[test]

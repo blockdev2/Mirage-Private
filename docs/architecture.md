@@ -37,21 +37,21 @@ flowchart LR
 | `apps/desktop/src/app/{settings,updates}.rs` | Ajustes window (page rail + pages) and the Atualizações page; `VelopackApp::build().run()` must stay the first statement of `main` because it handles the installer's hook arguments |
 | `apps/ui/src/useBridge.ts` | WebSocket lifecycle/reconnect and latest state; React components render it |
 
-The Cargo workspace contains six first-party packages, including the native desktop application. The vendored protocol tree is a separate workspace, excluded from the main workspace membership. The standalone `recon/probe-ts6` is outside both and uses the tracked protocol copy.
+The Cargo workspace contains eight first-party packages, including the native desktop application. The vendored protocol tree is a separate workspace, excluded from the main workspace membership. The standalone `recon/probe-ts6` is outside both and uses the tracked protocol copy.
 
 ## Session and threading constraints
 
 The protocol connection is `!Send`. Its event stream drives socket I/O and must be continuously polled by one owner. The bridge uses a multi-thread Tokio runtime while keeping the session future on the `block_on` thread. The HTTP server is a separate task. Do not move the session into an ordinary spawned `Send` task or introduce competing receive futures.
 
-The custom `Session::poll_with` multiplexes pending items, network events, microphone frames, and UI commands. Keep bounded microphone work and wake registration so one input cannot monopolize the loop. Avoid repeatedly cancelling receives with short timeouts; previous experiments reported delayed audio. Handshake/sync and disconnect drains have hard deadlines, and the pending item queue is capped at 4096.
+The custom `Session::poll_with` multiplexes pending items, network events, microphone frames, and UI commands. Keep bounded microphone work and wake registration so one input cannot monopolize the loop. Avoid repeatedly cancelling receives with short timeouts; previous experiments reported delayed audio. When the vendored library reports a temporary disconnection the bridge ends the session instead of letting it reconnect alone, because the replacement client would have lost the mute switches, whisper targets and streams; the native frontend reconnects, returns to the channel and sends the mute switches again. Handshake/sync and disconnect drains have hard deadlines, and the pending item queue is capped at 4096.
 
-Capture, playback, and key polling run separately. The PTT gate must shut down with an idle sender still open. Invalid bindings disable transmission. Hardware callbacks should avoid unbounded work or queues. A linear resampler, the upstream jitter handler, and RNNoise-based capture noise suppression are present. Adaptive jitter control and acoustic echo cancellation are not implemented. Synthetic tests cover denoiser behavior; microphone quality has not been validated with real hardware.
+Capture, playback, and key polling run separately. The PTT gate must shut down with an idle sender still open. Invalid bindings disable transmission. Playback, like capture, is supervised: a lost or stalled device is reopened, or replaced by the system default until the chosen one returns. Hardware callbacks should avoid unbounded work or queues. A linear resampler, the upstream jitter handler, and RNNoise-based capture noise suppression are present. Adaptive jitter control and acoustic echo cancellation are not implemented. Synthetic tests cover denoiser behavior; microphone quality has not been validated with real hardware.
 
 ## Protocol boundaries
 
 The implemented session uses the vendored TS3-compatible UDP handshake, command escaping, correlated replies, identity, bookkeeping, and voice transport. Unknown TS6 commands are surfaced through `StreamItem::UnknownCommand`. `Session::send_command` uses `OutCommand` and `write_arg`; do not concatenate unescaped user parameters.
 
-Earlier tests accepted `setupstream` and returned stream notifications. This does not implement WebRTC video. Earlier research found Matrix-related group-chat components and S3/services integration for files, but neither is integrated here. Voice-channel chat and persistent group chat require separate verification; do not assume all text workflows use Matrix. A successful `sendtextmessage` response did not establish message delivery in the historical server test.
+Earlier tests accepted `setupstream` and returned stream notifications. That test alone did not carry video: WebRTC streams are implemented separately, by `ts6-stream` (publisher and viewer), `ts6-capture` (screen capture) and the bridge, which relays the signaling through the session. Earlier research found Matrix-related group-chat components and S3/services integration for files, but neither is integrated here. Voice-channel chat and persistent group chat require separate verification; do not assume all text workflows use Matrix. A successful `sendtextmessage` response did not establish message delivery in the historical server test.
 
 Read [ts3j protocol research](protocol-ts3j.md), [Astrum research](protocol-ts6-astrum.md), and [WebSpeak research](webspeak.md) as historical reference, not as installed dependencies or a maintained external specification. Their line references refer to ignored research clones. Do not copy incompatible third-party code; see [notices](../client/THIRD_PARTY.md).
 
@@ -65,7 +65,7 @@ Private destination blocking is supplied by the vendored resolver and can be exp
 
 Keep the Rust core, native eframe/egui frontend, optional React browser frontend, and existing protocol fork; avoid a transport rewrite during maintenance hardening. Keep the existing MIT license and all upstream notices. Record vendored patches in [UPSTREAM.md](../client/UPSTREAM.md).
 
-Installer/release packaging, dedicated direct-message views, Matrix, WebRTC, S3, multi-user bridge authorization, non-Windows global key support, and comprehensive automated server integration tests remain future work. The unmaintained native codec dependency and broader late-join measurements require follow-up; see [AUDIT.md](AUDIT.md). Historical explanations of server/runtime causes are hypotheses or observations until reproduced with packet-level evidence.
+Matrix, S3, multi-user bridge authorization, non-Windows global key support, and comprehensive automated server integration tests remain future work. The unmaintained native codec dependency and broader late-join measurements require follow-up; see [AUDIT.md](AUDIT.md). Historical explanations of server/runtime causes are hypotheses or observations until reproduced with packet-level evidence.
 
 ## Current-channel chat
 
@@ -75,11 +75,17 @@ capability in `hello`. It validates the expected session and current channel,
 rejects blank/NUL/oversized content, and reports command acceptance separately
 from received messages. The browser renders received server events; the native
 frontend also tracks pending local sends and deduplicates matching echoes.
-Both bound their in-memory history to 200 messages. Channel history is kept per
+The browser keeps the last 200 messages in memory, the native client 500 per conversation. Channel history is kept per
 server by the native client; private and server-wide messages are not saved. `chat`
 takes a `scope` (channel, server, private) and the events carry `scope` and `peer_id`;
 the browser frontend renders channel messages only and ignores the others. Poke
 messages are only logged. See [channel chat](channel-chat.md) for verification limits.
+
+## Work without a visible window
+
+eframe does not call `App::ui` while the window is minimized, only `App::logic`.
+Event handling, reconnection, automatic away, uploads and message alerts
+therefore live in `logic`; `ui` only draws.
 
 ## Saved servers
 

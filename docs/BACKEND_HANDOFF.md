@@ -32,7 +32,7 @@ paths and raw output are intentionally omitted from this shared record.
 - `python scripts/check_repository.py`.
 - From `client`: `./scripts/build.ps1 test --locked --workspace`: 77 tests.
 - From `client`: `./scripts/build.ps1 build --locked --workspace`.
-- From `client`: `cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-desktop -- --check`.
+- From `client`: `cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-stream -p ts6-capture -p ts6-desktop -- --check`.
 - From `client`: `cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings`, with the documented CMake policy environment.
 - From `client/apps/ui`: `npm ci --ignore-scripts`, `npm run build`, `npm audit`: zero reported npm vulnerabilities.
 - `cargo audit --file client/Cargo.lock`: zero reported vulnerabilities; six unmaintained-dependency warnings remain. No new advisory ignores were added.

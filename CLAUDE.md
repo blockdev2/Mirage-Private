@@ -36,7 +36,7 @@ python scripts/check_repository.py
 cd client
 ./scripts/build.ps1 build --locked --workspace
 ./scripts/build.ps1 test --locked --workspace
-cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-desktop -- --check
+cargo fmt -p ts6-core -p ts6-audio -p ts6-input -p ts6-cli -p ts6-bridge -p ts6-stream -p ts6-capture -p ts6-desktop -- --check
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 cd apps/ui
 npm ci --ignore-scripts

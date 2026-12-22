@@ -386,6 +386,29 @@ pub struct Store {
     path: Option<PathBuf>,
     /// True when the last attempt to write the file failed.
     pub save_failed: bool,
+    /// The file exists but could not be read: never write over it.
+    unreadable: bool,
+}
+
+/// Reads the file; a program holding it for a moment (a backup, an antivirus)
+/// is given time to let go.
+fn read_patiently(path: &std::path::Path) -> io::Result<String> {
+    let mut tries = 0;
+    loop {
+        match fs::read_to_string(path) {
+            Err(error)
+                if tries < 4
+                    && !matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+            {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn default_path() -> Option<PathBuf> {
@@ -405,20 +428,30 @@ impl Store {
 
     pub fn open_at(path: Option<PathBuf>) -> Self {
         let mut data = Data::default();
+        let mut unreadable = false;
         if let Some(path) = &path {
-            if let Ok(text) = fs::read_to_string(path) {
-                match serde_json::from_str::<Data>(&text) {
-                    Ok(parsed) => data = parsed,
-                    Err(_) => {
-                        let _ = fs::rename(path, path.with_extension("json.bad"));
+            let parsed = match read_patiently(path) {
+                Ok(text) => serde_json::from_str::<Data>(&text).ok(),
+                Err(error) => match error.kind() {
+                    io::ErrorKind::NotFound => Some(Data::default()),
+                    io::ErrorKind::InvalidData => None,
+                    _ => {
+                        unreadable = true;
+                        Some(Data::default())
                     }
-                }
+                },
+            };
+            match parsed {
+                Some(parsed) => data = parsed,
+                // Damaged: set aside. If even that fails, leave it alone.
+                None => unreadable = fs::rename(path, path.with_extension("json.bad")).is_err(),
             }
         }
         let mut store = Self {
             data,
             path,
-            save_failed: false,
+            save_failed: unreadable,
+            unreadable,
         };
         store.sanitize();
         store
@@ -506,6 +539,10 @@ impl Store {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if self.unreadable {
+            self.save_failed = true;
+            return;
+        }
         let result = (|| -> io::Result<()> {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
@@ -1252,6 +1289,20 @@ mod tests {
         let store = Store::open_at(Some(path.clone()));
         assert!(store.data.profiles.is_empty());
         assert!(path.with_extension("json.bad").exists());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        // A folder in the file's place: it exists, and reading it fails.
+        let path = temp_file();
+        fs::create_dir_all(&path).unwrap();
+        let mut store = Store::open_at(Some(path.clone()));
+        store.add_profile("Ana", true);
+        store.save();
+        assert!(store.save_failed);
+        assert!(path.is_dir());
+        assert!(!path.with_extension("json.tmp").exists());
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -138,10 +138,14 @@ pub static SOUND_KBPS: AtomicU32 = AtomicU32::new(0);
 /// Starts a capture of the given monitor or window.
 pub type Starter = Box<dyn FnMut(CaptureSource, Quality) -> Result<Source, ShareFailure> + Send>;
 
+/// Longest wait for a stopped share to let go of the screen.
+const CAPTURE_RELEASE: Duration = Duration::from_secs(1);
+
 /// The share worker. Dropping it closes every viewer and stops the capture.
 pub struct ShareWorker {
     commands: Option<mpsc::Sender<ShareCommand>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Closes once the capture has been released.
+    released: std::sync::mpsc::Receiver<()>,
 }
 
 impl ShareWorker {
@@ -160,20 +164,21 @@ impl ShareWorker {
         starter: Starter,
     ) -> std::io::Result<Self> {
         let (commands, queue) = mpsc::channel(COMMAND_QUEUE);
-        let thread = std::thread::Builder::new()
+        let (capturing, released) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
             .name("screen-share".into())
             .spawn(move || {
                 match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 {
-                    Ok(runtime) => runtime.block_on(run(queue, events, bind, starter)),
+                    Ok(runtime) => runtime.block_on(run(queue, events, bind, starter, capturing)),
                     Err(error) => tracing::warn!(%error, "screen share runtime failed"),
                 }
             })?;
         Ok(Self {
             commands: Some(commands),
-            thread: Some(thread),
+            released,
         })
     }
 
@@ -188,11 +193,11 @@ impl ShareWorker {
 
 impl Drop for ShareWorker {
     fn drop(&mut self) {
-        // Closing the queue ends the loop, which closes the peers.
+        // Closing the queue ends the loop. Only the capture is waited for, as
+        // the next share may need the same screen; closing the peers can take
+        // seconds, and this runs on the loop that carries the voice.
         self.commands = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.released.recv_timeout(CAPTURE_RELEASE);
     }
 }
 
@@ -211,6 +216,7 @@ async fn run(
     events: mpsc::Sender<ShareEvent>,
     bind: IpAddr,
     mut starter: Starter,
+    capturing: std::sync::mpsc::Sender<()>,
 ) {
     let mut source: Option<Source> = None;
     let mut viewers: HashMap<u16, Viewer> = HashMap::new();
@@ -462,6 +468,8 @@ async fn run(
         }
     }
 
+    drop(source);
+    drop(capturing);
     for (_, entry) in viewers {
         let _ = tokio::time::timeout(Duration::from_secs(2), entry.publisher.close()).await;
     }

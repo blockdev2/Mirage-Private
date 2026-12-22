@@ -75,6 +75,7 @@ async fn muted_microphone_withholds_capture_and_discards_frames_before_resume() 
     engine.set_mic_muted(true);
     assert!(engine.transmitting_mic().is_none());
     engine.mic_tx.try_send(vec![2]).unwrap();
+    assert!(engine.transmitting_mic().is_none());
     engine.set_mic_muted(false);
     assert!(engine.transmitting_mic().unwrap().try_recv().is_err());
     engine.mic_tx.try_send(vec![3]).unwrap();
@@ -82,6 +83,19 @@ async fn muted_microphone_withholds_capture_and_discards_frames_before_resume() 
         engine.transmitting_mic().unwrap().try_recv().unwrap(),
         vec![3]
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn muting_while_talking_sends_the_end_marker_and_nothing_else() {
+    let mut engine = AudioEngine::new();
+    engine.tone = true; // counts as talking
+    engine.mic_tx.try_send(vec![1]).unwrap();
+    engine.set_mic_muted(true);
+    engine.mic_tx.try_send(vec![2]).unwrap();
+    let mic = engine.transmitting_mic().expect("the end marker");
+    assert!(mic.try_recv().unwrap().is_empty());
+    assert!(engine.transmitting_mic().is_none());
 }
 
 #[cfg(test)]
@@ -102,6 +116,10 @@ pub struct AudioEngine {
     mic_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     mic_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     mic_muted: bool,
+    /// Carries only the empty packet that ends our voice when we mute while
+    /// talking. A queue of its own, so no captured frame can follow it out.
+    end_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+    end_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     /// The mute switches as asked for and as the server has them.
     pub(crate) mute: crate::mute::MuteSync,
     /// Microphone and sound switches as last applied, to tell which one moved.
@@ -129,6 +147,7 @@ impl AudioEngine {
         // turned any brief stall into permanent latency: the backlog went out in
         // a burst and then sat in the listener's jitter buffer.
         let (mic_tx, mic_rx) = tokio::sync::mpsc::channel(MIC_QUEUE_FRAMES);
+        let (end_tx, end_rx) = tokio::sync::mpsc::channel(1);
         Self {
             playback: None,
             capture: None,
@@ -137,6 +156,8 @@ impl AudioEngine {
             mic_tx,
             mic_rx,
             mic_muted: false,
+            end_tx,
+            end_rx,
             mute: Default::default(),
             switches: (false, false),
             tone_stop: None,
@@ -156,13 +177,22 @@ impl AudioEngine {
     /// The session polls this for microphone frames.
     pub fn set_mic_muted(&mut self, muted: bool) {
         if muted != self.mic_muted {
+            let was_transmitting = self.transmitting();
             self.mic_muted = muted;
             while self.mic_rx.try_recv().is_ok() {}
+            while self.end_rx.try_recv().is_ok() {}
+            // Listeners stop showing us as talking right away.
+            if muted && was_transmitting {
+                let _ = self.end_tx.try_send(Vec::new());
+            }
         }
     }
 
     pub fn transmitting_mic(&mut self) -> Option<&mut tokio::sync::mpsc::Receiver<Vec<u8>>> {
-        (!self.mic_muted).then_some(&mut self.mic_rx)
+        if self.mic_muted {
+            return (!self.end_rx.is_empty()).then_some(&mut self.end_rx);
+        }
+        Some(&mut self.mic_rx)
     }
 
     /// A received voice packet: note who is speaking and queue it for playback.
@@ -220,7 +250,16 @@ impl AudioEngine {
             return;
         }
 
-        // Playback (receiving voice).
+        // Playback (receiving voice). Another chosen device needs a new stream.
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.wanted != config.output_device)
+        {
+            if let Some(playback) = self.playback.take() {
+                playback.stop();
+            }
+        }
         if self.playback.is_none() {
             match ts6_audio::start_playback(config.output_device.clone(), self.monitor.clone()) {
                 Ok(playback) => {
@@ -409,7 +448,7 @@ impl AudioEngine {
             transmitting: self.transmitting(),
             input_level_db: self.capture.as_ref().map(|c| c.level_db()),
             capture: self.capture.as_ref().map(|c| c.device_name.clone()),
-            playback: self.playback.as_ref().map(|p| p.device_name.clone()),
+            playback: self.playback.as_ref().and_then(|p| p.device_name()),
             tone: self.tone,
             ptt_binding: self.ptt_binding.clone(),
             levels: self
