@@ -27,7 +27,7 @@ use webrtc::media_stream::Track;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
 
 /// The frame slot is process-wide: these tests take turns.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Publisher {
     candidates: tokio::sync::mpsc::UnboundedSender<String>,

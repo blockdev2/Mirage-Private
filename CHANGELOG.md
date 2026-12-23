@@ -4,6 +4,12 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **The sound of a screen share no longer cuts out** every couple of seconds:
+  it does not wait for large pictures to be sent any more.
+- Large pictures leave in smaller bursts, which disturb the call less.
+
+## 0.2.14
+
 - **Sharing a window sends only that window's sound.** Until now it sent
   everything the computer played, as for a whole screen. Only the program that
   owns the window is heard (in a browser, that includes its other tabs). File
