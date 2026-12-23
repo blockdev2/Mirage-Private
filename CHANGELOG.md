@@ -4,6 +4,16 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Sharing a window sends only that window's sound.** Until now it sent
+  everything the computer played, as for a whole screen. Only the program that
+  owns the window is heard (in a browser, that includes its other tabs). File
+  Explorer windows, and programs that started Mirage, are shared without sound.
+- **No silence when another program holds the chosen output.** Mirage plays on
+  the Windows default output, says so, and returns to the chosen one when that
+  opens.
+
+## 0.2.13
+
 - **Minimized, Mirage keeps working**: it reconnects by itself, sounds private
   messages and goes away when you leave.
 - **After a short connection loss** Mirage reconnects properly, still muted or

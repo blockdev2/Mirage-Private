@@ -1,4 +1,5 @@
-//! WASAPI process loopback: all system audio except one process tree.
+//! WASAPI process loopback: all system audio except one process tree, or only
+//! one process tree.
 //!
 //! Needs a Windows build that has the process-loopback virtual device; when
 //! activation fails the error says so and the caller must not substitute plain
@@ -52,15 +53,14 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Completed_Impl {
     }
 }
 
-/// Captures system audio except `exclude_pid`'s process tree into
-/// [`system_audio`] until dropped.
+/// Captures system audio into [`system_audio`] until dropped.
 pub struct Loopback {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Loopback {
-    /// Starts the capture; fails (with the reason) when this Windows cannot.
+    /// Captures everything except `exclude_pid`'s process tree; fails (with the reason) when this Windows cannot.
     pub fn start(exclude_pid: u32) -> Result<Self> {
         Self::start_mode(
             exclude_pid,
@@ -68,7 +68,7 @@ impl Loopback {
         )
     }
 
-    /// Captures only `pid`'s process tree (used by tests to tell the modes apart).
+    /// Captures only `pid`'s process tree.
     pub fn start_only(pid: u32) -> Result<Self> {
         Self::start_mode(pid, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE)
     }

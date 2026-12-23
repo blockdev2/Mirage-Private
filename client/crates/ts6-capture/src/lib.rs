@@ -25,6 +25,8 @@ mod monitors;
 #[cfg(windows)]
 mod thumbnail;
 #[cfg(windows)]
+mod window_sound;
+#[cfg(windows)]
 mod windows_list;
 
 pub use config::{fit_size, CaptureConfig, CaptureSource, EncodedUnit, Quality};
@@ -35,5 +37,7 @@ pub use capture::ScreenCapture;
 pub use monitors::{list_monitors, MonitorInfo};
 #[cfg(windows)]
 pub use thumbnail::{thumbnail, Thumbnail};
+#[cfg(windows)]
+pub use window_sound::window_sound_process;
 #[cfg(windows)]
 pub use windows_list::{list_windows, WindowInfo};

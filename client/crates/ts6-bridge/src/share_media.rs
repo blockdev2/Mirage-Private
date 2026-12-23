@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 use ts6_capture::EncodedUnit;
 #[cfg(windows)]
 pub use ts6_capture::{
-    list_monitors as monitors, list_windows as windows, thumbnail, MonitorInfo, Thumbnail,
-    WindowInfo,
+    list_monitors as monitors, list_windows as windows, thumbnail, window_sound_process,
+    MonitorInfo, Thumbnail, WindowInfo,
 };
 pub use ts6_capture::{CaptureSource, Quality};
 use ts6_stream::{Publisher, Signal};

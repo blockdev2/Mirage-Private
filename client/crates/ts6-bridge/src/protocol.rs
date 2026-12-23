@@ -478,6 +478,9 @@ pub enum Event<'a> {
         input_level_db: Option<f32>,
         capture: Option<String>,
         playback: Option<String>,
+        /// `other_device`: the chosen output refused, `playback` is the one in
+        /// use. `unavailable`: no output opens, nothing is heard.
+        playback_problem: Option<&'static str>,
         tone: bool,
         ptt_binding: Option<String>,
         /// Our round-trip time to the server, when the server has reported it.
@@ -760,6 +763,7 @@ mod tests {
             input_level_db: None,
             capture: None,
             playback: Some("Speakers".into()),
+            playback_problem: None,
             tone: false,
             ptt_binding: Some("F13".into()),
             ping_ms: None,

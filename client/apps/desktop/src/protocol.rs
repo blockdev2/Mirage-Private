@@ -127,6 +127,9 @@ pub struct AudioEvent {
     pub input_level_db: Option<f32>,
     pub capture: Option<String>,
     pub playback: Option<String>,
+    /// Why the chosen output is not in use: `other_device` or `unavailable`.
+    #[serde(default)]
+    pub playback_problem: Option<String>,
     pub tone: bool,
     pub ptt_binding: Option<String>,
     /// Our round-trip time to the server. Older bridges do not send it.

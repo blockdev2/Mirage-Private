@@ -1065,10 +1065,13 @@ impl App {
                 }
                 ui.horizontal(|ui| {
                     row_label(ui, t.share_sound);
-                    theme::toggle(ui, &mut self.share_audio, t.share_audio)
-                        .on_hover_text(t.share_audio_hint);
-                    ui.label(egui::RichText::new(t.share_audio).color(theme::TEXT_2))
-                        .on_hover_text(t.share_audio_hint);
+                    let (label, hint) = match picker.tab {
+                        Tab::Screens => (t.share_audio, t.share_audio_hint),
+                        _ => (t.share_window_audio, t.share_window_audio_hint),
+                    };
+                    theme::toggle(ui, &mut self.share_audio, label).on_hover_text(hint);
+                    ui.label(egui::RichText::new(label).color(theme::TEXT_2))
+                        .on_hover_text(hint);
                 });
 
                 ui.add_space(8.0);

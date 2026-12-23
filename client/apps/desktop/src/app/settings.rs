@@ -635,6 +635,7 @@ impl App {
         let mut changed_live = false;
         let mut refresh = false;
         let mut apply = false;
+        let problem = self.playback_problem();
         let audio = &mut self.store.data.audio;
 
         group(ui, t.group_devices, |ui| {
@@ -660,6 +661,9 @@ impl App {
                         &self.devices.outputs,
                     );
                 });
+                if let Some(problem) = &problem {
+                    ui.label(RichText::new(problem).small().color(theme::WARNING));
+                }
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {

@@ -449,6 +449,7 @@ impl AudioEngine {
             input_level_db: self.capture.as_ref().map(|c| c.level_db()),
             capture: self.capture.as_ref().map(|c| c.device_name.clone()),
             playback: self.playback.as_ref().and_then(|p| p.device_name()),
+            playback_problem: self.playback.as_ref().and_then(|p| p.problem()),
             tone: self.tone,
             ptt_binding: self.ptt_binding.clone(),
             levels: self
@@ -474,6 +475,7 @@ pub struct Counters {
     pub input_level_db: Option<f32>,
     pub capture: Option<String>,
     pub playback: Option<String>,
+    pub playback_problem: Option<&'static str>,
     pub tone: bool,
     pub ptt_binding: Option<String>,
     /// Voice level (RMS, 0..1) of each peer talking right now.
@@ -560,6 +562,69 @@ mod safety_tests {
         // Leaving the call drops a cue that never played.
         engine.stop();
         assert_eq!(engine.pending_cue, None);
+    }
+
+    fn playback_until(
+        engine: &mut AudioEngine,
+        output: Option<&str>,
+        done: impl Fn(&Counters) -> bool,
+    ) -> bool {
+        // Invalid PTT keeps the microphone closed; only the output matters.
+        engine.configure(&AudioConfig {
+            enabled: true,
+            ptt: Some("not-a-key".into()),
+            output_device: output.map(Into::into),
+            ..AudioConfig::default()
+        });
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(10) {
+            if done(&engine.counters()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn an_output_that_does_not_open_is_reported() {
+        let mut engine = AudioEngine::new();
+        // Without any output (a build machine) nothing opens either.
+        assert!(playback_until(&mut engine, Some("no such output"), |c| {
+            c.playback_problem
+                == Some(match c.playback {
+                    Some(_) => "other_device",
+                    None => "unavailable",
+                })
+        }));
+        if engine.counters().playback.is_some() {
+            assert!(playback_until(&mut engine, None, |c| {
+                c.playback.is_some() && c.playback_problem.is_none()
+            }));
+        }
+        engine.stop();
+    }
+
+    /// Set `MIRAGE_BUSY_OUTPUT` to an output another program holds exclusively.
+    #[test]
+    #[ignore = "needs an output held by another program"]
+    fn a_busy_output_falls_back_and_keeps_playing() {
+        let busy = std::env::var("MIRAGE_BUSY_OUTPUT").unwrap();
+        let mut engine = AudioEngine::new();
+        assert!(playback_until(&mut engine, Some(&busy), |c| {
+            c.playback_problem == Some("other_device")
+        }));
+        println!("playing on {:?}", engine.counters().playback);
+        // Trying the busy output again must not interrupt the fallback.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(8) {
+            assert!(engine.counters().playback.is_some());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let played = engine.playback.as_ref().unwrap().frames_played();
+        println!("frames played {played}");
+        assert!(played > 300_000);
+        engine.stop();
     }
 
     #[test]
