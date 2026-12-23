@@ -244,6 +244,8 @@ pub struct Strings {
     pub share_watching: &'static str,
     pub share_audio: &'static str,
     pub share_audio_hint: &'static str,
+    pub share_window_audio: &'static str,
+    pub share_window_audio_hint: &'static str,
     pub share_quality: &'static str,
     /// Light, standard, high, max: name, size and bitrate.
     pub share_quality_levels: [&'static str; 6],
@@ -306,6 +308,8 @@ pub struct Strings {
     pub noise_hint_strong: &'static str,
     pub input: &'static str,
     pub output: &'static str,
+    pub output_other_prefix: &'static str,
+    pub output_unavailable: &'static str,
     pub system_default: &'static str,
     pub ptt_key: &'static str,
     pub apply_audio: &'static str,
@@ -404,6 +408,11 @@ impl Strings {
             "{} {address} (tentativa {attempt} de {max})",
             self.reconnect_text
         )
+    }
+
+    /// The chosen output refused; the sound comes out of `device`.
+    pub fn output_other(&self, device: &str) -> String {
+        format!("{} {device}.", self.output_other_prefix)
     }
 
     /// The toast text for a private message from `name`.
@@ -764,6 +773,8 @@ pub const PT: Strings = Strings {
         "Personalizado · resolução, FPS e taxa de bits à sua escolha",
     ],
     share_custom_resolution: "Resolução",
+    share_window_audio: "Enviar só o som desta janela",
+    share_window_audio_hint: "Vai junto só o som do programa dono da janela; num navegador, isso inclui as outras abas. Janelas do Explorador de Arquivos vão sem som.",
     share_sound: "Som",
     share_selected: "Vai compartilhar:",
     share_pick_screen: "Escolha uma tela.",
@@ -821,6 +832,8 @@ pub const PT: Strings = Strings {
     ptt_hint: "Tecla segurada para falar, por exemplo F13, V ou Mouse4.",
     input: "Microfone",
     output: "Saída de áudio",
+    output_other_prefix: "A saída escolhida não abriu (pode estar em uso por outro programa). O som está saindo em",
+    output_unavailable: "Nenhuma saída de áudio abriu: você não vai ouvir ninguém. Escolha outra em Ajustes, Áudio.",
     system_default: "Padrão do sistema",
     ptt_key: "Tecla push-to-talk",
     apply_audio: "Aplicar áudio",

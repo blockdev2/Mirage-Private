@@ -1915,6 +1915,22 @@ impl App {
         }
         ui.add_space(10.0);
         ui.separator();
+        if let Some(problem) = self.playback_problem() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(problem).small().color(theme::WARNING));
+        }
+    }
+
+    /// What to tell the person when the chosen output is not playing.
+    fn playback_problem(&self) -> Option<String> {
+        let audio = self.audio.as_ref().filter(|_| self.in_session())?;
+        match audio.playback_problem.as_deref()? {
+            "other_device" => Some(
+                self.t
+                    .output_other(audio.playback.as_deref().unwrap_or_default()),
+            ),
+            _ => Some(self.t.output_unavailable.to_string()),
+        }
     }
 }
 

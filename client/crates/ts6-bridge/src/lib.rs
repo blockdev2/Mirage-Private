@@ -489,6 +489,7 @@ fn publish_audio(
             input_level_db: counters.input_level_db,
             capture: counters.capture,
             playback: counters.playback,
+            playback_problem: counters.playback_problem,
             tone: counters.tone,
             ptt_binding: counters.ptt_binding,
             ping_ms: own.map(|net| net.ping_ms),
@@ -823,8 +824,11 @@ async fn session_task(
                             protocol::share_quality(quality.as_deref(), custom).unwrap_or_default();
                         // Stream sound is best effort: where the system cannot
                         // capture it the share goes ahead without sound.
+                        // The old capture goes first: ending it turns off the
+                        // queue the new one feeds.
+                        share_sound = None;
                         let audio = audio
-                            && match ShareSound::start() {
+                            && match ShareSound::start(source) {
                                 Ok(started) => {
                                     share_sound = Some(started);
                                     true
@@ -1016,23 +1020,34 @@ fn stream_actions(
     }
 }
 
-/// Captures the computer's sound (everything but Mirage) for a share while
-/// alive; the share worker reads it from `ts6_audio::system_audio`.
+/// Captures the sound of a share while alive: everything but Mirage for a
+/// screen, only the window's program for a window; the share worker reads it from `ts6_audio::system_audio`.
 struct ShareSound {
     #[cfg(windows)]
     _capture: ts6_audio::loopback::Loopback,
 }
 
 impl ShareSound {
-    fn start() -> Result<Self, String> {
+    fn start(source: share_media::CaptureSource) -> Result<Self, String> {
         #[cfg(windows)]
         {
-            ts6_audio::loopback::Loopback::start(std::process::id())
+            use ts6_audio::loopback::Loopback;
+            let capture = match source {
+                share_media::CaptureSource::Monitor(_) => Loopback::start(std::process::id()),
+                // Never the whole computer instead: the person chose one window.
+                share_media::CaptureSource::Window(window) => {
+                    let program = share_media::window_sound_process(window)
+                        .ok_or("this window's sound cannot be told apart")?;
+                    Loopback::start_only(program)
+                }
+            };
+            capture
                 .map(|capture| Self { _capture: capture })
                 .map_err(|error| format!("{error:#}"))
         }
         #[cfg(not(windows))]
         {
+            let _ = source;
             Err("stream sound needs Windows".to_owned())
         }
     }
@@ -2079,5 +2094,88 @@ mod cue_tests {
             membership_cue(&mut members, &snapshot(&[(1, 7, true)])),
             Some(Cue::Join)
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod share_sound_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A window of a program of its own, playing a quiet tone or silent.
+    fn program(title: &str, wav: Option<&std::path::Path>) -> std::process::Child {
+        let play = wav.map_or(String::new(), |wav| {
+            format!(
+                "(New-Object Media.SoundPlayer '{}').PlayLooping();",
+                wav.display()
+            )
+        });
+        std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command"])
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms; {play} \
+                 $f = New-Object Windows.Forms.Form; $f.Text = '{title}'; \
+                 $f.Width = 300; $f.Height = 200; [void]$f.ShowDialog()"
+            ))
+            .spawn()
+            .unwrap()
+    }
+
+    fn window(title: &str) -> share_media::CaptureSource {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            if let Some(found) = share_media::windows().iter().find(|w| w.title == title) {
+                return share_media::CaptureSource::Window(found.id);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("no window {title}");
+    }
+
+    fn peak(source: share_media::CaptureSource) -> f32 {
+        let _sound = ShareSound::start(source).expect("the capture starts");
+        let queue = ts6_audio::system_audio::system_audio();
+        let (start, mut peak, mut frame) = (Instant::now(), 0.0f32, [0.0f32; 1920]);
+        while start.elapsed() < Duration::from_secs(3) {
+            while queue.take_frame(&mut frame) {
+                peak = frame.iter().fold(peak, |m, s| m.max(s.abs()));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        peak
+    }
+
+    #[test]
+    #[ignore = "needs a desktop and an output device; plays a quiet tone"]
+    fn a_shared_window_sends_only_its_own_sound() {
+        let samples: Vec<u8> = (0..48_000)
+            .flat_map(|i| (((i as f32 * 0.0576).sin() * 1500.0) as i16).to_le_bytes())
+            .collect();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend((36 + samples.len() as u32).to_le_bytes());
+        wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend(48_000u32.to_le_bytes());
+        wav.extend(96_000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data");
+        wav.extend((samples.len() as u32).to_le_bytes());
+        wav.extend(samples);
+        let path = std::env::temp_dir().join("mirage-window-sound.wav");
+        std::fs::write(&path, wav).unwrap();
+
+        let mut silent = program("MirageSilentWindow", None);
+        let mut playing = program("MiragePlayingWindow", Some(&path));
+        let (quiet, loud) = (window("MirageSilentWindow"), window("MiragePlayingWindow"));
+        let silent_peak = peak(quiet);
+        let playing_peak = peak(loud);
+        let screen_peak = peak(share_media::CaptureSource::Monitor(None));
+        for child in [&mut silent, &mut playing] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_file(&path);
+        println!("silent {silent_peak:.4}, playing {playing_peak:.4}, screen {screen_peak:.4}");
+        assert_eq!(silent_peak, 0.0, "another program's sound leaked");
+        assert!(playing_peak > 0.01, "the window's own sound is missing");
+        assert!(screen_peak > 0.01, "a screen still sends everything");
     }
 }

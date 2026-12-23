@@ -87,6 +87,8 @@ pub struct Playback {
     pub wanted: Option<String>,
     /// The device playing now; `None` while none could be opened.
     device: Arc<std::sync::Mutex<Option<String>>>,
+    /// The last attempt found no output that opens.
+    failed: Arc<AtomicBool>,
     packets: SyncSender<(u16, InAudioBuf)>,
     volumes: Volumes,
     cues: Cues,
@@ -104,6 +106,16 @@ impl Playback {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
+    }
+
+    /// `other_device` while the chosen output refuses and another one plays,
+    /// `unavailable` while none opens.
+    pub fn problem(&self) -> Option<&'static str> {
+        match (self.device_name(), &self.wanted) {
+            (Some(name), Some(wanted)) if name != *wanted => Some("other_device"),
+            (None, _) if self.failed.load(Ordering::Relaxed) => Some("unavailable"),
+            _ => None,
+        }
     }
 
     /// Interleaved frames handed to the device.
@@ -268,6 +280,8 @@ impl Renderer {
 
 /// No callback for this long means the device vanished without an error.
 const STALL: Duration = Duration::from_secs(3);
+/// Between attempts to return to the chosen device from a fallback.
+const BACK: Duration = Duration::from_secs(3);
 /// Between attempts to open a device that is not there.
 const RETRY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(50);
@@ -351,6 +365,7 @@ fn supervise(
     shared: &Shared,
     playing: &std::sync::Mutex<Option<String>>,
     live: &AtomicBool,
+    failed: &AtomicBool,
     stop: &AtomicBool,
 ) {
     let set_playing = |name: Option<String>| {
@@ -372,15 +387,25 @@ fn supervise(
             if now != seen {
                 (seen, seen_at) = (now, Instant::now());
             }
-            // On a fallback device, switch back once the chosen one returns.
-            let back = wanted.as_ref().is_some_and(|wanted| wanted != name)
-                && checked_at.elapsed() > Duration::from_secs(2)
-                && {
+            // On a fallback device, switch back once the chosen one opens. It
+            // may be there and still refuse, so the fallback plays until then.
+            let back = wanted
+                .as_ref()
+                .filter(|wanted| *wanted != name && checked_at.elapsed() > BACK)
+                .and_then(|wanted| {
                     checked_at = Instant::now();
-                    pick_output(wanted.clone())
-                        .is_some_and(|d| &crate::devices::device_name(&d) != name)
-                };
-            if lost.load(Ordering::Relaxed) || seen_at.elapsed() > STALL || back {
+                    let device = pick_output(Some(wanted.clone()))
+                        .filter(|d| crate::devices::device_name(d) == *wanted)?;
+                    let stream = open_stream(&device, shared, &lost).ok()?;
+                    Some((stream, wanted.clone()))
+                });
+            if let Some((stream, name)) = back {
+                tracing::info!(device = %name, "back on the chosen output");
+                set_playing(Some(name.clone()));
+                (seen, seen_at) = (shared.frames.load(Ordering::Relaxed), Instant::now());
+                ticks = 0;
+                open = Some((stream, name));
+            } else if lost.load(Ordering::Relaxed) || seen_at.elapsed() > STALL {
                 tracing::warn!("playback interrupted, reopening");
                 open = None;
                 set_playing(None);
@@ -390,14 +415,20 @@ fn supervise(
         if open.is_none() && Instant::now() >= retry_at {
             retry_at = Instant::now() + RETRY;
             lost.store(false, Ordering::Relaxed);
-            let result = pick_output(wanted.clone())
-                .ok_or_else(|| anyhow!("no output device"))
-                .and_then(|device| {
-                    // Voice from before the interruption is stale.
-                    *shared.mixer.lock().unwrap_or_else(|p| p.into_inner()) = Mixer::new();
-                    let stream = open_stream(&device, shared, &lost)?;
-                    Ok((stream, crate::devices::device_name(&device)))
-                });
+            // Voice from before the interruption is stale.
+            *shared.mixer.lock().unwrap_or_else(|p| p.into_inner()) = Mixer::new();
+            let try_open = |device: Option<String>| {
+                let device = pick_output(device).ok_or_else(|| anyhow!("no output device"))?;
+                let stream = open_stream(&device, shared, &lost)?;
+                Ok::<_, anyhow::Error>((stream, crate::devices::device_name(&device)))
+            };
+            // Another program may hold the chosen output for itself.
+            let result = try_open(wanted.clone()).or_else(|error| {
+                wanted.as_ref().ok_or(error)?;
+                try_open(None)
+            });
+            checked_at = Instant::now();
+            failed.store(result.is_err(), Ordering::Relaxed);
             match result {
                 Ok((stream, name)) => {
                     tracing::info!(device = %name, "playback started");
@@ -442,6 +473,8 @@ pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playba
 
     let (thread_shared, thread_stop) = (shared.clone(), stop.clone());
     let (thread_playing, wanted) = (playing.clone(), device.clone());
+    let failed = Arc::new(AtomicBool::new(false));
+    let thread_failed = failed.clone();
     let thread = std::thread::Builder::new()
         .name("ts6-playback".into())
         .spawn(move || {
@@ -469,7 +502,7 @@ pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playba
                         }
                     }
                 });
-            supervise(&wanted, &thread_shared, &thread_playing, &live, &thread_stop);
+            supervise(&wanted, &thread_shared, &thread_playing, &live, &thread_failed, &thread_stop);
             if let Ok(pump) = pump {
                 let _ = pump.join();
             }
@@ -478,6 +511,7 @@ pub fn start_playback(device: Option<String>, monitor: Monitor) -> Result<Playba
     Ok(Playback {
         wanted: device,
         device: playing,
+        failed,
         packets,
         volumes: shared.volumes,
         cues: shared.cues,

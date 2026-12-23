@@ -1,5 +1,5 @@
-//! System audio of a screen share: everything the computer plays except Mirage
-//! itself, captured through WASAPI process loopback. The share worker encodes
+//! System audio of a share: everything the computer plays except Mirage itself
+//! for a screen, only the window's program for a window. It is captured through WASAPI process loopback. The share worker encodes
 //! it and sends it on the stream's own WebRTC audio track, which is where the
 //! official TS6 client sends and expects stream sound (its shares arrive with
 //! about 50 Opus packets a second on that track). It never touches the voice.
