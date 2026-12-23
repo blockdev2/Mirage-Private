@@ -11,7 +11,7 @@ pub const MAX_WATCH: usize = ts6_audio::stream_audio::STREAM_SINKS;
 mod peer;
 
 #[cfg(all(test, windows))]
-mod loopback_tests;
+pub(crate) mod loopback_tests;
 
 /// Requests from the session loop. Payloads are SDP / ICE JSON as relayed
 /// by the TS6 server; they are never logged.

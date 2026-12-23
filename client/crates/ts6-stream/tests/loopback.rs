@@ -118,6 +118,76 @@ async fn streams_with(bind: IpAddr, mut publisher: Publisher, check: impl Fn(&Pu
     viewer.close().await;
 }
 
+/// A busy 1080p60 share: a keyframe every two seconds is many times a normal
+/// frame. The sound must not wait for it to leave, or listeners hear a cut at
+/// every keyframe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sound_keeps_its_pace_while_keyframes_leave() {
+    let mut publisher = Publisher::adaptive(LOCALHOST, 6000)
+        .await
+        .expect("publisher");
+    let mut viewer = Viewer::new(LOCALHOST).await.expect("viewer");
+    let offer = publisher.offer().await.expect("offer");
+    let answer = viewer.accept_offer(&offer).await.expect("answer");
+    publisher.apply(Signal::Answer(answer)).await.unwrap();
+    for _ in 0..300 {
+        for json in drain(publisher.signals()).await {
+            viewer.apply(Signal::parse(&json).unwrap()).await.unwrap();
+        }
+        for json in drain(viewer.signals()).await {
+            publisher
+                .apply(Signal::parse(&json).unwrap())
+                .await
+                .unwrap();
+        }
+        if publisher.is_connected() {
+            break;
+        }
+    }
+    assert!(publisher.is_connected());
+
+    let picture = |bytes: usize| {
+        let mut data = synthetic_sample();
+        data.extend(std::iter::repeat_n(0x5a, bytes));
+        data
+    };
+    // 6 Mbit/s on average: 300 kB keyframes, 9 kB frames between them.
+    let (key, delta) = (picture(300_000), picture(7_000));
+    let frame = Duration::from_micros(16_667);
+    let start = tokio::time::Instant::now();
+    let video = async {
+        for n in 0..300u32 {
+            tokio::time::sleep_until(start + frame * n).await;
+            let data = if n % 120 == 0 { &key } else { &delta };
+            publisher.send_sample(data.clone(), frame).await.unwrap();
+        }
+    };
+    let track = publisher.sound();
+    let sound = async {
+        for n in 0..250u32 {
+            tokio::time::sleep_until(start + Duration::from_millis(20) * n).await;
+            track.send(vec![0x5a; 320]).await.unwrap();
+        }
+    };
+    tokio::join!(video, sound);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (packets, gap) = viewer.sound();
+    eprintln!(
+        "sound packets {packets}, longest gap {gap:?}, picture packets {}",
+        viewer.packets()
+    );
+    assert!(
+        packets >= 245,
+        "only {packets} of 250 sound packets arrived"
+    );
+    assert!(
+        gap < Duration::from_millis(80),
+        "the sound stopped for {gap:?}"
+    );
+    publisher.close().await;
+    viewer.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_sent_before_the_viewer_answers() {
     let publisher = Publisher::new(LOCALHOST).await.expect("publisher");

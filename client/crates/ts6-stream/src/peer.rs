@@ -5,12 +5,11 @@
 //! Nothing here logs SDP, ICE candidates or addresses.
 
 use crate::feedback::{is_keyframe_request, KeyframeForwarder};
+use crate::pacing::SoundFirstPacer;
 use crate::runtime::media_runtime;
 use crate::signal::Signal;
 use anyhow::{anyhow, bail, Context, Result};
-use rtc::interceptor::{
-    BandwidthEstimator, EstimatorStats, Gcc, PacerBuilder, PacketReport, Registry, Slot,
-};
+use rtc::interceptor::{BandwidthEstimator, EstimatorStats, Gcc, PacketReport, Registry, Slot};
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
@@ -49,6 +48,7 @@ const SIGNAL_QUEUE: usize = 64;
 /// Candidates held while the remote description is still missing.
 const PENDING_CANDIDATES: usize = 64;
 const H264_PAYLOAD_TYPE: PayloadType = 102;
+pub(crate) const OPUS_PAYLOAD_TYPE: PayloadType = 111;
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f";
 
 fn opus() -> RTCRtpCodecParameters {
@@ -60,7 +60,7 @@ fn opus() -> RTCRtpCodecParameters {
             sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
             rtcp_feedback: vec![],
         },
-        payload_type: 111,
+        payload_type: OPUS_PAYLOAD_TYPE,
     }
 }
 
@@ -90,7 +90,16 @@ struct Shared {
     signals: Sender<Signal>,
     connected: Arc<AtomicBool>,
     packets: Arc<AtomicU64>,
+    sound: Arc<Mutex<SoundArrivals>>,
     vpn: Arc<Mutex<VpnHold>>,
+}
+
+/// When the sound packets of a stream arrived.
+#[derive(Default)]
+struct SoundArrivals {
+    packets: u64,
+    last: Option<Instant>,
+    longest_gap: Duration,
 }
 
 /// Tailscale candidates kept back until the direct paths had their chance.
@@ -144,14 +153,25 @@ impl PeerConnectionEventHandler for Shared {
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
         let packets = Arc::clone(&self.packets);
+        let sound = Arc::clone(&self.sound);
         let Some(runtime) = media_runtime() else {
             return;
         };
         runtime.spawn(Box::pin(async move {
             while let Some(event) = track.poll().await {
-                if matches!(event, TrackRemoteEvent::OnRtpPacket(_)) {
+                let TrackRemoteEvent::OnRtpPacket(packet) = event else {
+                    continue;
+                };
+                if packet.header.payload_type != OPUS_PAYLOAD_TYPE {
                     packets.fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
+                let now = Instant::now();
+                let mut sound = sound.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(last) = sound.last.replace(now) {
+                    sound.longest_gap = sound.longest_gap.max(now - last);
+                }
+                sound.packets += 1;
             }
         }));
     }
@@ -417,10 +437,7 @@ async fn connect(
             // The library's pacer starts at 1 Mbit/s and follows only changes
             // of the estimate. On a good path the estimate never changes, so
             // the pacer held a 6 Mbit/s share back and the delay kept growing.
-            .with(
-                Slot::Pacer,
-                PacerBuilder::new().with_target_bitrate(rate).build(),
-            )
+            .with(Slot::Pacer, SoundFirstPacer::new(rate))
         }
         None => Registry::new(),
     };
@@ -445,6 +462,35 @@ async fn connect(
     Ok(Arc::new(connection))
 }
 
+/// The sound of one viewer's stream.
+#[derive(Clone)]
+pub struct SoundTrack {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    /// What the viewer's answer agreed on; `None` until then, or without sound.
+    payload_type: Arc<Mutex<Option<PayloadType>>>,
+}
+
+impl SoundTrack {
+    /// Sends one 20 ms Opus frame. Without a viewer answer, or when the viewer
+    /// declined sound, it is dropped.
+    pub async fn send(&self, opus: Vec<u8>) -> Result<()> {
+        let payload_type = *self.payload_type.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(payload_type) = payload_type else {
+            return Ok(());
+        };
+        self.track
+            .sample_writer(self.ssrc, payload_type)
+            .write_sample(&Sample {
+                data: opus.into(),
+                duration: Duration::from_millis(20),
+                ..Sample::new(Instant::now())
+            })
+            .await
+            .map_err(|_| anyhow!("cannot send the sound"))
+    }
+}
+
 /// Sends one stream, picture and sound, to one viewer. TS6 streams are peer to
 /// peer, so a stream with several viewers has one publisher per viewer.
 pub struct Publisher {
@@ -453,11 +499,9 @@ pub struct Publisher {
     ssrc: u32,
     /// The stream's sound, Opus stereo. The official client sends a share's
     /// sound on this track and plays it from there.
-    audio: Arc<TrackLocalStaticSample>,
-    audio_ssrc: u32,
+    sound: SoundTrack,
     /// Set once the viewer's answer is applied; nothing is sent before.
     payload_type: Mutex<Option<PayloadType>>,
-    audio_payload_type: Mutex<Option<PayloadType>>,
     remote: Remote,
     signal_tx: Sender<Signal>,
     signals: Receiver<Signal>,
@@ -517,6 +561,7 @@ impl Publisher {
             signals: signal_tx.clone(),
             connected: Arc::clone(&connected),
             packets: Arc::new(AtomicU64::new(0)),
+            sound: Arc::default(),
             vpn: Arc::clone(&vpn),
         };
         let connection = connect(bind, media, shared, estimator, true).await?;
@@ -609,10 +654,12 @@ impl Publisher {
             connection,
             track,
             ssrc,
-            audio,
-            audio_ssrc,
+            sound: SoundTrack {
+                track: audio,
+                ssrc: audio_ssrc,
+                payload_type: Arc::default(),
+            },
             payload_type: Mutex::new(None),
-            audio_payload_type: Mutex::new(None),
             remote: Remote::default(),
             signal_tx,
             signals,
@@ -757,7 +804,8 @@ impl Publisher {
                 *self.payload_type.lock().unwrap_or_else(|e| e.into_inner()) = Some(video);
                 // A viewer that declines sound still gets the picture.
                 *self
-                    .audio_payload_type
+                    .sound
+                    .payload_type
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = audio;
                 open_remote(&self.connection, &self.remote).await
@@ -835,25 +883,10 @@ impl Publisher {
             .map_err(|_| anyhow!("cannot send the sample"))
     }
 
-    /// Sends one 20 ms Opus frame of the stream's sound. Without a viewer
-    /// answer, or when the viewer declined sound, it is dropped.
-    pub async fn send_audio(&self, opus: Vec<u8>) -> Result<()> {
-        let Some(payload_type) = *self
-            .audio_payload_type
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        else {
-            return Ok(());
-        };
-        self.audio
-            .sample_writer(self.audio_ssrc, payload_type)
-            .write_sample(&Sample {
-                data: opus.into(),
-                duration: Duration::from_millis(20),
-                ..Sample::new(Instant::now())
-            })
-            .await
-            .map_err(|_| anyhow!("cannot send the sound"))
+    /// The stream's sound, to be sent from anywhere: it must not wait for
+    /// whoever is busy with the picture.
+    pub fn sound(&self) -> SoundTrack {
+        self.sound.clone()
     }
 
     pub async fn close(&self) {
@@ -870,13 +903,14 @@ fn rand_ssrc() -> u32 {
     nanos | 1
 }
 
-/// Receives one video stream. Counts RTP packets for now; decoding arrives
-/// with the viewer UI.
+/// Receives one stream and counts its packets: the far end in tests (the
+/// client's own viewer lives in the bridge).
 pub struct Viewer {
     connection: Arc<dyn PeerConnection>,
     remote: Remote,
     signals: Receiver<Signal>,
     packets: Arc<AtomicU64>,
+    sound: Arc<Mutex<SoundArrivals>>,
 }
 
 impl Viewer {
@@ -885,12 +919,17 @@ impl Viewer {
         media
             .register_codec(h264(), RtpCodecKind::Video)
             .map_err(|_| anyhow!("cannot register H.264"))?;
+        media
+            .register_codec(opus(), RtpCodecKind::Audio)
+            .map_err(|_| anyhow!("cannot register Opus"))?;
         let (signal_tx, signals) = channel(SIGNAL_QUEUE);
+        let sound = Arc::new(Mutex::new(SoundArrivals::default()));
         let packets = Arc::new(AtomicU64::new(0));
         let shared = Shared {
             signals: signal_tx,
             connected: Arc::new(AtomicBool::new(false)),
             packets: Arc::clone(&packets),
+            sound: Arc::clone(&sound),
             vpn: Arc::default(),
         };
         Ok(Self {
@@ -898,6 +937,7 @@ impl Viewer {
             remote: Remote::default(),
             signals,
             packets,
+            sound,
         })
     }
 
@@ -942,7 +982,13 @@ impl Viewer {
         &mut self.signals
     }
 
-    /// RTP packets received so far.
+    /// Sound packets received so far and the longest wait between two of them.
+    pub fn sound(&self) -> (u64, Duration) {
+        let sound = self.sound.lock().unwrap_or_else(|e| e.into_inner());
+        (sound.packets, sound.longest_gap)
+    }
+
+    /// Picture packets received so far.
     pub fn packets(&self) -> u64 {
         self.packets.load(Ordering::Relaxed)
     }
