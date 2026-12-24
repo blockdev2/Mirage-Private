@@ -139,6 +139,13 @@ pub struct Incoming {
     pub mine: bool,
 }
 
+/// A server-wide or private message set aside across a reconnection, with the
+/// other person's unique id when it is private.
+pub struct Kept {
+    uid: Option<String>,
+    entry: Entry,
+}
+
 #[derive(Default)]
 pub struct ChatLog {
     entries: VecDeque<Entry>,
@@ -147,6 +154,49 @@ pub struct ChatLog {
 impl ChatLog {
     pub fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Takes out what is not saved on disk. A private message whose person
+    /// has no unique id cannot be matched again and is left to be cleared.
+    pub fn take_personal(&mut self, uid_of: impl Fn(u16) -> Option<String>) -> Vec<Kept> {
+        let mut kept = Vec::new();
+        for mut entry in std::mem::take(&mut self.entries) {
+            let uid = match entry.scope {
+                Scope::Channel => None,
+                Scope::Server => None,
+                Scope::Private => match entry.peer.and_then(&uid_of) {
+                    Some(uid) => Some(uid),
+                    None => continue,
+                },
+            };
+            if entry.scope == Scope::Channel {
+                self.entries.push_back(entry);
+                continue;
+            }
+            // Its answer went with the old session.
+            if matches!(entry.delivery, Delivery::Pending(_)) {
+                entry.delivery = Delivery::Failed(Failure::Offline);
+            }
+            (entry.from_id, entry.request, entry.sent) = (None, None, None);
+            kept.push(Kept { uid, entry });
+        }
+        kept
+    }
+
+    /// Puts them back under the person's id of now; those of people who are
+    /// not there stay in `kept`.
+    pub fn put_back(&mut self, kept: &mut Vec<Kept>, id_of: impl Fn(&str) -> Option<u16>) {
+        for mut item in std::mem::take(kept) {
+            if let Some(uid) = &item.uid {
+                let Some(id) = id_of(uid) else {
+                    kept.push(item);
+                    continue;
+                };
+                item.entry.peer = Some(id);
+                item.entry.from_id = (!item.entry.mine).then_some(id);
+            }
+            self.push(item.entry);
+        }
     }
 
     /// Puts back messages kept from an earlier session. Call it before any
@@ -386,6 +436,37 @@ mod tests {
             TIME,
         );
         log
+    }
+
+    #[test]
+    fn private_messages_follow_the_person_across_a_reconnection() {
+        let mut log = ChatLog::default();
+        for (scope, peer, text) in [
+            (Scope::Private, Some(4), "oi"),
+            (Scope::Server, None, "aviso"),
+        ] {
+            let incoming = Incoming {
+                scope,
+                channel: None,
+                from_id: peer,
+                peer,
+                author: "Ana".into(),
+                text: text.into(),
+                mine: false,
+            };
+            log.receive(incoming, Instant::now(), (1, 2));
+        }
+        let mut kept = log.take_personal(|id| (id == 4).then(|| "uid-ana".to_string()));
+        log.clear();
+        // Ana has not come back yet: only the server message returns.
+        log.put_back(&mut kept, |_| None);
+        assert_eq!((log.entries.len(), kept.len()), (1, 1));
+        log.put_back(&mut kept, |uid| (uid == "uid-ana").then_some(9));
+        assert!(kept.is_empty());
+        assert_eq!(
+            (log.entries[1].peer, log.entries[1].from_id),
+            (Some(9), Some(9))
+        );
     }
 
     #[test]

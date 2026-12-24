@@ -415,6 +415,22 @@ impl Strings {
         format!("{} {device}.", self.output_other_prefix)
     }
 
+    /// The toast of a poke.
+    pub fn poked_by(&self, name: &str, message: &str) -> String {
+        match message {
+            "" => format!("{name} te cutucou"),
+            _ => format!("{name} te cutucou: {message}"),
+        }
+    }
+
+    /// How a poke reads in the conversation.
+    pub fn poke_line(&self, message: &str) -> String {
+        match message {
+            "" => "👉 Cutucada".to_string(),
+            _ => format!("👉 Cutucada: {message}"),
+        }
+    }
+
     /// The toast text for a private message from `name`.
     pub fn dm_from(&self, name: &str) -> String {
         format!("{} {name}", self.dm_from_prefix)

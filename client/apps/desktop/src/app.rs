@@ -154,6 +154,19 @@ struct DmNotice {
     at: Instant,
     /// The taskbar has been asked for attention.
     alerted: bool,
+    /// The message of a poke; it stays on screen until dealt with.
+    poke: Option<String>,
+}
+
+/// What a lost connection would take from the screen: server-wide and private
+/// messages, which are not on disk. People are kept by their unique id, since
+/// client ids change with a session.
+#[derive(Default)]
+struct KeptChat {
+    address: String,
+    entries: Vec<chat::Kept>,
+    /// Unread private conversations: (unique id, name, count).
+    unread: Vec<(String, String, u32)>,
 }
 
 /// A chat attachment's local state.
@@ -296,6 +309,8 @@ pub struct App {
     dm_notice: Option<DmNotice>,
     /// Private messages not read yet: who (client id), their name, how many.
     dm_unread: Vec<(u16, String, u32)>,
+    /// Waiting for the reconnection to put it back.
+    kept_chat: KeptChat,
     /// People our voice goes to instead of the channel; empty when normal.
     whisper: Vec<u16>,
     /// Trying to get back to a server whose connection was lost.
@@ -462,6 +477,7 @@ impl App {
             chat_to: ChatTo::Channel,
             dm_notice: None,
             dm_unread: Vec::new(),
+            kept_chat: Default::default(),
             whisper: Vec::new(),
             reconnect: None,
             auto_connecting: false,
@@ -593,6 +609,7 @@ impl App {
                             );
                         }
                     }
+                    self.keep_personal_chat();
                     self.snapshot = None;
                     self.audio = None;
                     self.watching.clear();
@@ -672,6 +689,7 @@ impl App {
                     // Voice works as soon as the call starts, with the saved settings.
                     self.apply_audio();
                 }
+                self.put_back_chat(&snapshot);
                 // After a reconnection, go back to the channel we were in when
                 // the connection was lost, unless it needs a password or is gone.
                 if let Some(channel) = self.rejoin.take() {
@@ -740,11 +758,17 @@ impl App {
                     }
                 }
             }
-            BridgeEvent::Chat(message) => {
+            BridgeEvent::Chat(mut message) => {
                 // Channel messages carry their channel; server-wide and
                 // private ones carry none. Bridges that predate `scope` only
                 // sent channel messages.
+                let poke = (message.scope.as_deref() == Some("poke")).then(|| message.text.clone());
+                if let Some(text) = &poke {
+                    // Also kept in the conversation with whoever poked.
+                    message.text = self.t.poke_line(text);
+                }
                 let (scope, channel) = match message.scope.as_deref() {
+                    Some("poke") => (Scope::Private, None),
                     Some("server") => (Scope::Server, None),
                     Some("private") => (Scope::Private, None),
                     _ => (Scope::Channel, message.channel.parse::<u64>().ok()),
@@ -753,13 +777,14 @@ impl App {
                     // Say so when it is not the conversation already open.
                     if let Some(peer) = message
                         .peer_id
-                        .filter(|p| self.chat_to != ChatTo::Person(*p))
+                        .filter(|p| poke.is_some() || self.chat_to != ChatTo::Person(*p))
                     {
                         self.dm_notice = Some(DmNotice {
                             peer,
                             name: message.sender.clone(),
                             at: Instant::now(),
                             alerted: false,
+                            poke: poke.clone(),
                         });
                         match self.dm_unread.iter_mut().find(|u| u.0 == peer) {
                             Some(unread) => unread.2 += 1,
@@ -1760,12 +1785,16 @@ impl App {
         let Some(notice) = self.dm_notice.as_ref() else {
             return;
         };
-        if notice.at.elapsed() > DM_TOAST {
+        if notice.poke.is_none() && notice.at.elapsed() > DM_TOAST {
             self.dm_notice = None;
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
         let (peer, name) = (notice.peer, notice.name.clone());
+        let title = match &notice.poke {
+            Some(text) => t.poked_by(&name, text),
+            None => t.dm_from(&name),
+        };
         let mut answer = false;
         let mut dismiss = false;
         egui::Area::new(egui::Id::NULL.with("dm-toast"))
@@ -1779,7 +1808,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(16, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t.dm_from(&name)).color(theme::TEXT));
+                            ui.label(RichText::new(title).color(theme::TEXT));
                             if ui.button(t.dm_answer).clicked() {
                                 answer = true;
                             }
@@ -2970,6 +2999,53 @@ impl App {
             }
             _ => self.file_saves.push((key, target)),
         }
+    }
+
+    /// Sets the messages a reconnection should bring back aside; anything else
+    /// that ends a session forgets them.
+    fn keep_personal_chat(&mut self) {
+        if self.reconnect.is_none() {
+            self.kept_chat = KeptChat::default();
+            return;
+        }
+        // Failed attempts pass here too, with nothing left to take.
+        let (Some(address), Some(snapshot)) = (&self.session_address, &self.snapshot) else {
+            return;
+        };
+        let uid = |id| snapshot.clients.iter().find(|c| c.id == id)?.uid.clone();
+        self.kept_chat = KeptChat {
+            address: address.clone(),
+            entries: self.chat.take_personal(uid),
+            unread: self
+                .dm_unread
+                .iter()
+                .filter_map(|(id, name, count)| Some((uid(*id)?, name.clone(), *count)))
+                .collect(),
+        };
+    }
+
+    /// Brings them back once the same server is there again, each private one
+    /// as soon as its person is.
+    fn put_back_chat(&mut self, snapshot: &Snapshot) {
+        if self.session_address.as_ref() != Some(&self.kept_chat.address) {
+            self.kept_chat = KeptChat::default();
+            return;
+        }
+        let id = |uid: &str| {
+            snapshot
+                .clients
+                .iter()
+                .find(|c| !c.is_self && c.uid.as_deref() == Some(uid))
+                .map(|c| c.id)
+        };
+        self.chat.put_back(&mut self.kept_chat.entries, id);
+        self.kept_chat.unread.retain(|(uid, name, count)| {
+            let Some(peer) = id(uid) else {
+                return true;
+            };
+            self.dm_unread.push((peer, name.clone(), *count));
+            false
+        });
     }
 
     /// Writes the delivered conversations to disk when they changed.

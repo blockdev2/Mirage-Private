@@ -643,7 +643,9 @@ async fn session_task(
                                     };
                                     Some(("private", String::new(), peer))
                                 }
-                                ts6_core::MessageTarget::Poke(_) => None,
+                                // Only one aimed at us is worth showing.
+                                ts6_core::MessageTarget::Poke(_) => (!message.from_self)
+                                    .then(|| ("poke", String::new(), message.invoker_id)),
                             };
                             if routed.is_none() {
                                 log(
