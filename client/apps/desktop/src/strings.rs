@@ -250,8 +250,6 @@ pub struct Strings {
     /// Light, standard, high, max: name, size and bitrate.
     pub share_quality_levels: [&'static str; 6],
     pub share_custom_resolution: &'static str,
-    pub share_sound: &'static str,
-    pub share_selected: &'static str,
     pub share_pick_screen: &'static str,
     pub share_pick_window: &'static str,
     pub share_custom_fps: &'static str,
@@ -791,8 +789,6 @@ pub const PT: Strings = Strings {
     share_custom_resolution: "Resolução",
     share_window_audio: "Enviar só o som desta janela",
     share_window_audio_hint: "Vai junto só o som do programa dono da janela; num navegador, isso inclui as outras abas. Janelas do Explorador de Arquivos vão sem som.",
-    share_sound: "Som",
-    share_selected: "Vai compartilhar:",
     share_pick_screen: "Escolha uma tela.",
     share_pick_window: "Escolha uma janela.",
     share_custom_fps: "FPS",

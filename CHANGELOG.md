@@ -4,6 +4,8 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **New screen share dialog:** what can be shared on the left; a preview of
+  the choice, quality, sound and the buttons on the right.
 - The call bar no longer has the "more options" button; settings stay on the
   gear.
 - Dependencies updated: webrtc 0.21.2, rtc 0.21.4, serde 1.0.230 and small

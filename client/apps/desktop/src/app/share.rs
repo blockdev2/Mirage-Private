@@ -45,8 +45,6 @@ pub(super) struct Picker {
     windows: Vec<Choice>,
     selected: Option<Source>,
     previews: Previews,
-    /// Height of everything but the grid, as drawn last frame.
-    chrome: f32,
 }
 
 /// Bridge names of the quality presets, in the order of `share_quality_levels`.
@@ -62,7 +60,14 @@ const WINDOW_TITLE_MAX: usize = 44;
 const PREVIEW_EVERY: Duration = Duration::from_secs(2);
 /// Preview pictures are at most this big (they are drawn smaller).
 const PREVIEW_SIZE: (u32, u32) = (384, 216);
-const PICKER_WIDTH: f32 = 680.0;
+/// The dialog's two columns: what can be shared, and how. Together with the
+/// margins they fit the app's smallest window (1000 x 640).
+const PICKER_WIDTH: f32 = 600.0;
+const PICKER_SIDE_WIDTH: f32 = 280.0;
+const PICKER_SIDE_MARGIN: f32 = 14.0;
+const PICKER_HEIGHT: f32 = 580.0;
+/// The side column without its preview.
+const PICKER_SIDE_REST: f32 = 400.0;
 const LIVE_PANEL_WIDTH: f32 = 320.0;
 /// Cards per row: screens are few and worth a bigger picture.
 const SCREEN_COLUMNS: usize = 2;
@@ -70,12 +75,12 @@ const WINDOW_COLUMNS: usize = 3;
 const CARD_GAP: f32 = 12.0;
 /// Title and detail under a card's picture.
 const CARD_TEXT_HEIGHT: f32 = 52.0;
-/// First guess of the dialog's height without its grid; measured after that.
-const PICKER_CHROME: f32 = 330.0;
 /// Room left between the dialog and the window's edges.
 const WINDOW_MARGIN: f32 = 16.0;
 /// The grid never gets shorter than this, however small the window.
 const GRID_MIN_HEIGHT: f32 = 180.0;
+/// Height of the custom quality rows under the grid.
+const CUSTOM_HEIGHT: f32 = 236.0;
 
 /// Small still pictures of sources, taken on a helper thread so a slow
 /// window never stalls the interface.
@@ -330,7 +335,6 @@ impl Picker {
             windows,
             selected: current.or(primary),
             previews: Previews::default(),
-            chrome: PICKER_CHROME,
         }
     }
 
@@ -470,6 +474,71 @@ fn segmented(
         }
     }
     picked
+}
+
+/// The quality levels, two to a row, so every name fits the side column.
+fn quality_grid(ui: &mut egui::Ui, names: &[&str], selected: &mut usize) {
+    let width = ui.available_width();
+    for (row, pair) in names.chunks(2).enumerate() {
+        let (track, _) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+        let half = (width - 6.0) / 2.0;
+        for (column, name) in pair.iter().enumerate() {
+            let index = row * 2 + column;
+            let rect = Rect::from_min_size(
+                track.min + vec2((half + 6.0) * column as f32, 0.0),
+                vec2(half, track.height()),
+            );
+            let is_selected = index == *selected;
+            let response =
+                ui.interact(rect, ui.scope_id().with(("quality", index)), Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, is_selected, *name)
+            });
+            let fill = if is_selected {
+                theme::ACCENT_SOFT
+            } else if response.hovered() {
+                theme::SURFACE_HOVER
+            } else {
+                theme::SURFACE
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, CornerRadius::same(6), fill);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(
+                    1.0,
+                    if is_selected {
+                        theme::ACCENT
+                    } else {
+                        theme::BORDER
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            let (color, family) = if is_selected {
+                (theme::TEXT, theme::semibold())
+            } else {
+                (theme::TEXT_2, theme::medium())
+            };
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                *name,
+                FontId::new(13.0, family),
+                color,
+            );
+            if response.has_focus() {
+                theme::focus_ring(painter, rect);
+            }
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                *selected = index;
+            }
+        }
+    }
 }
 
 /// The row's name, left-aligned in a fixed column so the options line up.
@@ -989,13 +1058,8 @@ impl App {
         let sources: Vec<Source> = picker.shown().iter().map(|c| c.source).collect();
         picker.previews.refresh(ctx, sources);
         // Both tabs share one height, so switching does not move the dialog.
-        let window_card = card_width(WINDOW_COLUMNS) * 9.0 / 16.0 + CARD_TEXT_HEIGHT;
-        let room = ctx.content_rect().height() - WINDOW_MARGIN;
-        let grid_height = (window_card * 2.0 + CARD_GAP)
-            .min(room - picker.chrome)
-            .max(GRID_MIN_HEIGHT);
-        // The custom rows scroll when even the shortest grid leaves too little.
-        let custom_height = (room - GRID_MIN_HEIGHT - PICKER_CHROME - 50.0).max(90.0);
+        // 40 is the frame's margin above and below.
+        let height = (ctx.content_rect().height() - WINDOW_MARGIN - 40.0).min(PICKER_HEIGHT);
         let mut close = false;
         let mut start = None;
         let modal = egui::Modal::new(egui::Id::unique("share-picker"))
@@ -1005,113 +1069,154 @@ impl App {
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
-                ui.set_width(PICKER_WIDTH);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(t.share_screen)
-                            .font(FontId::new(18.0, theme::semibold()))
-                            .color(theme::TEXT),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::glyph_button(ui, icon::X, t.close, 28.0, 0.0).clicked() {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab, label, count) in [
-                        (Tab::Screens, t.share_screens, picker.monitors.len()),
-                        (Tab::Windows, t.share_windows, picker.windows.len()),
-                    ] {
-                        let label = format!("{label}  {count}");
-                        if segment(ui, &label, picker.tab == tab).clicked() {
-                            picker.tab = tab;
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-                if let Some(source) = source_grid(ui, t, picker, grid_height) {
-                    start = Some(source);
-                }
-
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    row_label(ui, t.share_quality);
-                    let names = quality_names(t);
-                    let width = ui.available_width();
-                    if let Some(index) = segmented(ui, width, &names, self.share_quality, "") {
-                        self.share_quality = index;
-                    }
-                });
-                if self.share_quality == CUSTOM_QUALITY {
-                    ui.add_space(8.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("share-custom")
-                        .max_height(custom_height)
-                        .show(ui, |ui| custom_rows(ui, t, &mut self.share_custom));
-                } else if let Some(label) = t.share_quality_levels.get(self.share_quality) {
-                    ui.horizontal(|ui| {
-                        row_label(ui, "");
-                        ui.label(
-                            egui::RichText::new(quality_detail(label))
-                                .color(theme::TEXT_3)
-                                .size(12.0),
-                        );
-                    });
-                }
-                ui.horizontal(|ui| {
-                    row_label(ui, t.share_sound);
-                    let (label, hint) = match picker.tab {
-                        Tab::Screens => (t.share_audio, t.share_audio_hint),
-                        _ => (t.share_window_audio, t.share_window_audio_hint),
-                    };
-                    theme::toggle(ui, &mut self.share_audio, label).on_hover_text(hint);
-                    ui.label(egui::RichText::new(label).color(theme::TEXT_2))
-                        .on_hover_text(hint);
-                });
-
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let go = ui
-                            .add_enabled_ui(picker.start_source().is_some(), |ui| {
-                                theme::button(ui, t.share_start, None, theme::Tone::Primary, 140.0)
-                            })
-                            .inner;
-                        if go.clicked() {
-                            start = picker.start_source();
-                        }
-                        if theme::button(ui, t.cancel, None, theme::Tone::Secondary, 110.0)
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                        // What the button will share, in whatever room is left.
-                        let text = match picker.selected_choice() {
-                            Some(choice) => format!("{} {}", t.share_selected, choice.title),
-                            None if picker.tab == Tab::Screens => t.share_pick_screen.to_owned(),
-                            None => t.share_pick_window.to_owned(),
-                        };
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(text).color(theme::TEXT_2))
-                                    .truncate(),
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(PICKER_WIDTH, height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(vec2(PICKER_WIDTH, height));
+                            ui.set_max_width(PICKER_WIDTH);
+                            let top = ui.cursor().top();
+                            ui.label(
+                                egui::RichText::new(t.share_screen)
+                                    .font(FontId::new(18.0, theme::semibold()))
+                                    .color(theme::TEXT),
                             );
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (tab, label, count) in [
+                                    (Tab::Screens, t.share_screens, picker.monitors.len()),
+                                    (Tab::Windows, t.share_windows, picker.windows.len()),
+                                ] {
+                                    let label = format!("{label}  {count}");
+                                    if segment(ui, &label, picker.tab == tab).clicked() {
+                                        picker.tab = tab;
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            let custom = self.share_quality == CUSTOM_QUALITY;
+                            let below = if custom { CUSTOM_HEIGHT + 10.0 } else { 0.0 };
+                            let used = ui.cursor().top() - top;
+                            let grid = (height - used - below).max(GRID_MIN_HEIGHT);
+                            if let Some(source) = source_grid(ui, t, picker, grid) {
+                                start = Some(source);
+                            }
+                            if custom {
+                                ui.add_space(10.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("share-custom")
+                                    .max_height((height - used - grid - 10.0).max(90.0))
+                                    .show(ui, |ui| custom_rows(ui, t, &mut self.share_custom));
+                            }
+                        },
+                    );
+                    egui::Frame::new()
+                        .fill(theme::SIDEBAR)
+                        .stroke(Stroke::new(1.0, theme::BORDER_SOFT))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(PICKER_SIDE_MARGIN as i8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                let inner = height - 2.0 * PICKER_SIDE_MARGIN - 2.0;
+                                ui.set_width(PICKER_SIDE_WIDTH);
+                                ui.set_min_height(inner);
+                                // What will be shared, as large as the column allows.
+                                let preview_height = (inner - PICKER_SIDE_REST)
+                                    .clamp(90.0, PICKER_SIDE_WIDTH * 9.0 / 16.0);
+                                let (preview, _) = ui.allocate_exact_size(
+                                    vec2(PICKER_SIDE_WIDTH, preview_height),
+                                    Sense::hover(),
+                                );
+                                let choice = picker.selected_choice();
+                                let texture = choice.and_then(|c| picker.previews.get(c.source));
+                                paint_preview(ui.painter(), preview, texture, icon::SHARE_SCREEN);
+                                let (title, detail) = match choice {
+                                    Some(choice) => (choice.title.as_str(), choice.detail.as_str()),
+                                    None if picker.tab == Tab::Screens => (t.share_pick_screen, ""),
+                                    None => (t.share_pick_window, ""),
+                                };
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(title)
+                                            .font(FontId::new(14.0, theme::semibold()))
+                                            .color(theme::TEXT),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(detail).size(12.0).color(theme::TEXT_3),
+                                    )
+                                    .truncate(),
+                                );
+
+                                ui.add_space(10.0);
+                                ui.label(egui::RichText::new(t.share_quality).color(theme::TEXT_2));
+                                quality_grid(ui, &quality_names(t), &mut self.share_quality);
+                                // Two lines are kept, so picking a level moves nothing.
+                                let meaning = t
+                                    .share_quality_levels
+                                    .get(self.share_quality)
+                                    .map_or("", |label| quality_detail(label));
+                                ui.allocate_ui(vec2(PICKER_SIDE_WIDTH, 32.0), |ui| {
+                                    ui.set_min_size(vec2(PICKER_SIDE_WIDTH, 32.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(meaning)
+                                                .size(12.0)
+                                                .color(theme::TEXT_3),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+
+                                let (label, hint) = match picker.tab {
+                                    Tab::Screens => (t.share_audio, t.share_audio_hint),
+                                    _ => (t.share_window_audio, t.share_window_audio_hint),
+                                };
+                                ui.horizontal(|ui| {
+                                    theme::toggle(ui, &mut self.share_audio, label)
+                                        .on_hover_text(hint);
+                                    ui.label(egui::RichText::new(label).color(theme::TEXT_2))
+                                        .on_hover_text(hint);
+                                });
+
+                                // The two answers sit at the foot of the column.
+                                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                    if theme::button(
+                                        ui,
+                                        t.cancel,
+                                        None,
+                                        theme::Tone::Secondary,
+                                        PICKER_SIDE_WIDTH,
+                                    )
+                                    .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                    let go = ui
+                                        .add_enabled_ui(picker.start_source().is_some(), |ui| {
+                                            theme::button(
+                                                ui,
+                                                t.share_start,
+                                                None,
+                                                theme::Tone::Primary,
+                                                PICKER_SIDE_WIDTH,
+                                            )
+                                        })
+                                        .inner;
+                                    if go.clicked() {
+                                        start = picker.start_source();
+                                    }
+                                });
+                            });
                         });
-                    });
                 });
             });
-        let chrome = modal.response.rect.height() - grid_height;
-        if (chrome - picker.chrome).abs() > 0.5 {
-            picker.chrome = chrome;
-            ctx.request_repaint();
-        }
         if modal.should_close() {
             close = true;
         }
@@ -1153,7 +1258,6 @@ mod tests {
             windows: Vec::new(),
             selected: Some(source),
             previews: super::Previews::default(),
-            chrome: 0.0,
         };
         assert_eq!(picker.start_source(), Some(source));
         picker.tab = super::Tab::Windows;
