@@ -1,6 +1,6 @@
 # Team integration and agent handoff
 
-Owner-directed workflow for https://github.com/blockdev2/Mirage-Private.
+Owner-directed workflow for https://github.com/pomishi/Mirage-Private.
 
 ## Two branches
 

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Public releases of Mirage.
-pub const DEFAULT_SOURCE: &str = "https://github.com/blockdev2/Mirage-Private";
+pub const DEFAULT_SOURCE: &str = "https://github.com/pomishi/Mirage-Private";
 /// Overrides [`DEFAULT_SOURCE`]: a repository URL or a folder holding a release.
 pub const SOURCE_ENV: &str = "MIRAGE_UPDATE_URL";
 
