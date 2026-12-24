@@ -44,7 +44,6 @@ Review focused on first-party architecture, affected modules and dependencies, m
 | `docs/AUDIT.md`, `docs/maintenance-plan.md` | Findings, evidence, scope, implementation decisions and progress |
 | `.github/ISSUE_TEMPLATE/bug_report.yml`, `feature_request.yml` | English issue forms with sanitized evidence |
 | `.github/PULL_REQUEST_TEMPLATE.md` | Scope, checks, compatibility, security and documentation review |
-| `.github/dependabot.yml` | Weekly Cargo/npm/action update proposals; no automerge |
 | `.github/workflows/ci.yml` | Windows offline checks, dependency audit, history secret scanning |
 | `.editorconfig`, `.gitattributes` | Shared text/formatting conventions |
 | `rust-toolchain.toml`, `client/apps/ui/.node-version` | Tested toolchain versions |

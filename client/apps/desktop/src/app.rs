@@ -2417,12 +2417,12 @@ impl App {
         }
     }
 
-    /// Microphone, headphones, screen share, options and hang up, centered
+    /// Microphone, headphones, screen share and hang up, centered
     /// under the participants.
     fn call_controls(&mut self, ui: &mut egui::Ui) {
         let t = self.t;
         let whispering = !self.whisper.is_empty();
-        let count = if whispering { 6.0 } else { 5.0 };
+        let count = if whispering { 5.0 } else { 4.0 };
         let total = count * CONTROL_SIZE + (count - 1.0) * CONTROL_GAP;
         let mut stop_whisper = false;
         ui.horizontal(|ui| {
@@ -2471,12 +2471,6 @@ impl App {
             }
 
             self.share_button(ui, CONTROL_SIZE);
-
-            if theme::icon_button(ui, icon::DOTS_THREE, t.more_options, false, CONTROL_SIZE)
-                .clicked()
-            {
-                self.show_settings = true;
-            }
 
             if theme::icon_button_danger(ui, icon::PHONE_DISCONNECT, t.leave_call, CONTROL_SIZE)
                 .clicked()

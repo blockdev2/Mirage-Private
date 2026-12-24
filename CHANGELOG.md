@@ -4,6 +4,14 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- The call bar no longer has the "more options" button; settings stay on the
+  gear.
+- Dependencies updated: webrtc 0.21.2, rtc 0.21.4, serde 1.0.230 and small
+  updates in the web interface and the probes. Dependabot version updates are
+  off, since the repository keeps only `main` and `archive`.
+
+## 0.2.18
+
 - **Updates come from the repository's new address**, `pomishi/Mirage-Private`.
   Older versions still reach it through GitHub's redirect.
 
