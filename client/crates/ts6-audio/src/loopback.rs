@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::{implement, Interface, PCWSTR};
@@ -17,12 +17,13 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
     IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
-    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-    AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
-    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
-    PROCESS_LOOPBACK_MODE, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+    IAudioCaptureClient, IAudioClient, AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, PROCESS_LOOPBACK_MODE,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
     PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE, VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
     WAVEFORMATEX,
 };
@@ -87,6 +88,9 @@ impl Loopback {
                 match started {
                     Ok((client, capture, event)) => {
                         let _ = ready_tx.send(Ok(()));
+                        let only_one_program =
+                            mode == PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+                        tracing::info!(only_one_program, "share sound capture started");
                         pump(&client, &capture, event, &flag);
                         // SAFETY: the client was started below; the handle is ours.
                         unsafe {
@@ -131,6 +135,7 @@ impl Drop for Loopback {
             let _ = thread.join();
         }
         system_audio().set_on(false);
+        tracing::info!("share sound capture stopped");
     }
 }
 
@@ -236,7 +241,28 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
     let _ = client;
     let sink = system_audio();
     let mut stereo: Vec<f32> = Vec::with_capacity(4_096);
+    // A gap or a break here is heard by the viewers, whatever the network does.
+    let (mut packets, mut frames_in, mut silent, mut breaks) = (0u32, 0u64, 0u32, 0u32);
+    let (mut max_gap, mut peak, mut clipped) = (Duration::ZERO, 0.0f32, 0u64);
+    let (mut last_packet, mut since) = (Instant::now(), Instant::now());
     while !stop.load(Ordering::Relaxed) {
+        if since.elapsed() >= Duration::from_secs(5) {
+            let (queued, dropped) = sink.take_stats();
+            tracing::info!(
+                packets,
+                frames = frames_in,
+                silent,
+                breaks,
+                max_gap_ms = max_gap.as_millis() as u64,
+                peak,
+                clipped,
+                queued,
+                dropped,
+                "share sound capture, last 5 s"
+            );
+            (packets, frames_in, silent, breaks) = (0, 0, 0, 0);
+            (max_gap, peak, clipped, since) = (Duration::ZERO, 0.0, 0, Instant::now());
+        }
         // SAFETY: waiting on our own event handle.
         let waited = unsafe { WaitForSingleObject(event, 100) };
         if waited != WAIT_OBJECT_0 {
@@ -256,6 +282,12 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
                 {
                     break;
                 }
+                max_gap = max_gap.max(last_packet.elapsed());
+                last_packet = Instant::now();
+                packets += 1;
+                frames_in += u64::from(frames);
+                silent += u32::from(flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0);
+                breaks += u32::from(flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32) != 0);
                 stereo.clear();
                 let count = frames as usize * usize::from(CHANNELS);
                 if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data.is_null() {
@@ -267,6 +299,10 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
                 true
             };
             if more {
+                for sample in &stereo {
+                    peak = peak.max(sample.abs());
+                    clipped += u64::from(sample.abs() >= 1.0);
+                }
                 sink.push(&stereo);
             }
         }

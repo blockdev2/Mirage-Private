@@ -21,6 +21,9 @@ const MAX_QUEUED: usize = 14_400;
 struct State {
     samples: VecDeque<f32>,
     playing: bool,
+    /// For the log: times it ran dry, and samples dropped as too old.
+    underruns: u32,
+    dropped: usize,
 }
 
 /// Highest stream volume (200%).
@@ -74,6 +77,7 @@ impl StreamAudio {
         state.samples.extend(mono);
         let excess = state.samples.len().saturating_sub(MAX_QUEUED);
         state.samples.drain(..excess);
+        state.dropped += excess;
         if state.samples.len() >= PREBUFFER {
             state.playing = true;
         }
@@ -84,6 +88,16 @@ impl StreamAudio {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.samples.clear();
         state.playing = false;
+    }
+
+    /// (times it ran dry, samples dropped, samples waiting) since the last call.
+    pub fn take_stats(&self) -> (u32, usize, usize) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            std::mem::take(&mut state.underruns),
+            std::mem::take(&mut state.dropped),
+            state.samples.len(),
+        )
     }
 
     /// Add queued audio to `mono`. Called from the audio callback, so it never
@@ -103,6 +117,7 @@ impl StreamAudio {
         }
         if state.samples.is_empty() {
             state.playing = false;
+            state.underruns += 1;
         }
     }
 }

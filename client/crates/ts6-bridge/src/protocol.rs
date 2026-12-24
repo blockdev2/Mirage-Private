@@ -376,6 +376,43 @@ pub struct DeviceLists {
     pub outputs: Vec<Device>,
 }
 
+impl Command {
+    /// What to call it in the log; `None` for the periodic ones.
+    pub fn logged_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Connect { .. } => "connect",
+            Self::Chat { .. } => "chat",
+            Self::ChatAttach { .. } => "chat_attach",
+            Self::ChatFetch { .. } => "chat_fetch",
+            Self::Admin { .. } => "admin",
+            Self::Disconnect => "disconnect",
+            Self::Join { .. } => "join",
+            Self::Nick { .. } => "nick",
+            Self::Away { .. } => "away",
+            Self::Whisper { .. } => "whisper",
+            Self::Mute { .. } => "mute",
+            Self::Audio { .. } => "audio",
+            Self::Devices => "devices",
+            Self::Refresh => return None,
+            Self::Volume { .. } => return None,
+            Self::ConnectionInfo { .. } => return None,
+            Self::SetAvatar { .. } => "set_avatar",
+            Self::MediaDone { .. } => return None,
+            Self::AvatarUploaded { .. } => "avatar_uploaded",
+            Self::AttachmentSent { .. } => "attachment_sent",
+            Self::ChatFileDone { .. } => "chat_file_done",
+            Self::Tick => return None,
+            Self::WatchStream { .. } => "watch_stream",
+            Self::StopWatching { .. } => "stop_watching",
+            Self::StreamWorker { .. } => return None,
+            Self::ShareStart { .. } => "share_start",
+            Self::ShareStop => "share_stop",
+            Self::ShareQuality { .. } => "share_quality",
+            Self::ShareWorker(..) => return None,
+        })
+    }
+}
+
 /// Events pushed to the UI.
 #[derive(Debug, Serialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
@@ -511,6 +548,16 @@ pub enum Event<'a> {
 
 /// Send an event to every connected UI.
 pub fn publish(sender: &tokio::sync::broadcast::Sender<String>, event: &Event<'_>) {
+    // Refusals only, by their code: results also carry names and messages.
+    match event {
+        Event::ChatResult {
+            code: Some(code), ..
+        } => tracing::warn!(code, "chat send failed"),
+        Event::AdminResult {
+            code: Some(code), ..
+        } => tracing::warn!(code, "admin operation failed"),
+        _ => {}
+    }
     if let Ok(json) = serde_json::to_string(event) {
         let _ = sender.send(json);
     }

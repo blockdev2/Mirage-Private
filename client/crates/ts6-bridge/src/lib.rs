@@ -291,7 +291,10 @@ async fn ws_session(socket: WebSocket, app: App) {
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<Command>(text.as_str()) {
                         Ok(command) => {
-                            tracing::debug!(?command, "ui command");
+                            // The name only: a command carries passwords and messages.
+                            if let Some(name) = command.logged_name() {
+                                tracing::info!(command = name, "ui command");
+                            }
                             let _ = app.commands.send(command).await;
                         }
                         Err(error) => {
@@ -1755,8 +1758,9 @@ pub fn serve_blocking_without_ui(port: u16) -> anyhow::Result<()> {
     // chat, no credentials) go to `mirage.log` in the config folder.
     if std::env::var_os("MIRAGE_LOG_FILE").is_none() && std::env::var_os("RUST_LOG").is_none() {
         let path = ts6_core::config::default_config_dir().join("mirage.log");
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 2_000_000) {
-            let _ = std::fs::remove_file(&path);
+        // The previous run's log is kept once it gets large.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 8_000_000) {
+            let _ = std::fs::rename(&path, path.with_extension("old.log"));
         }
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
         std::env::set_var("MIRAGE_LOG_FILE", path);
@@ -1767,7 +1771,7 @@ pub fn serve_blocking_without_ui(port: u16) -> anyhow::Result<()> {
             // The WebRTC driver logs every failed send from a virtual network
             // adapter as an error, several times a second and with addresses:
             // that buries the useful lines and puts addresses in the log.
-            "warn,ts6_bridge::stream_media=info,ts6_bridge::share_media=info,ts6_stream=info,webrtc::peer_connection::driver=off",
+            "warn,ts6_bridge=info,ts6_core=info,ts6_audio=info,ts6_capture=info,ts6_input=info,ts6_stream=info,ts6_desktop=info,webrtc::peer_connection::driver=off",
         );
     }
     init_logging("warn");

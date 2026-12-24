@@ -52,7 +52,7 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
     file.write_all(json.as_bytes())
         .context("writing identity file")?;
     file.sync_all().context("syncing identity file")?;
-    tracing::info!(path = %path.display(), "created new identity");
+    tracing::info!("created new identity");
     Ok(identity)
 }
 

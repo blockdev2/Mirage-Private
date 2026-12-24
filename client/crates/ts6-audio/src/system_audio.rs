@@ -8,7 +8,7 @@
 //! played by Mirage, would be captured and sent back to the viewers.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Older audio is dropped past this (200 ms of stereo): a stalled sender must
@@ -21,6 +21,8 @@ const MAX_QUEUED: usize = 19_200;
 pub struct SystemAudio {
     samples: Mutex<VecDeque<f32>>,
     on: AtomicBool,
+    /// Samples dropped because the sender fell behind.
+    dropped: AtomicU64,
 }
 
 impl SystemAudio {
@@ -43,6 +45,13 @@ impl SystemAudio {
         // Whole frames only, so left and right never swap.
         let excess = samples.len().saturating_sub(MAX_QUEUED) & !1;
         samples.drain(..excess);
+        self.dropped.fetch_add(excess as u64, Ordering::Relaxed);
+    }
+
+    /// (samples waiting, samples dropped since the last call), for the log.
+    pub fn take_stats(&self) -> (usize, u64) {
+        let queued = self.samples.lock().unwrap_or_else(|p| p.into_inner()).len();
+        (queued, self.dropped.swap(0, Ordering::Relaxed))
     }
 
     pub fn clear(&self) {

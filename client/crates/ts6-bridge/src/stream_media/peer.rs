@@ -670,12 +670,15 @@ async fn play_audio(track: Arc<dyn TrackRemote>, output: Output) {
     let sink = stream_audio(output.slot);
     let mut last: Option<u16> = None;
     let (mut packets, mut concealed, mut since) = (0u32, 0u32, Instant::now());
+    let (mut late, mut max_gap, mut arrived) = (0u32, std::time::Duration::ZERO, Instant::now());
     while let Some(event) = track.poll().await {
         let packet = match event {
             TrackRemoteEvent::OnRtpPacket(packet) => packet,
             TrackRemoteEvent::OnEnded => break,
             _ => continue,
         };
+        max_gap = max_gap.max(arrived.elapsed());
+        arrived = Instant::now();
         if !output.visible.load(Ordering::Relaxed) {
             // Hidden: silent, and no concealment for the gap when shown again.
             last = None;
@@ -686,6 +689,7 @@ async fn play_audio(track: Arc<dyn TrackRemote>, output: Output) {
         if let Some(previous) = last {
             let step = seq.wrapping_sub(previous);
             if step == 0 || step > 0x8000 {
+                late += 1;
                 continue;
             }
             for _ in 1..step.min(4) {
@@ -701,8 +705,19 @@ async fn play_audio(track: Arc<dyn TrackRemote>, output: Output) {
             sink.push(pcm);
         }
         if since.elapsed() >= Duration::from_secs(5) {
-            tracing::info!(packets, concealed, "stream audio, last 5 s");
+            let (underruns, dropped, queued) = sink.take_stats();
+            tracing::info!(
+                packets,
+                concealed,
+                late,
+                max_gap_ms = max_gap.as_millis() as u64,
+                underruns,
+                dropped,
+                queued,
+                "stream audio, last 5 s"
+            );
             (packets, concealed, since) = (0, 0, Instant::now());
+            (late, max_gap) = (0, std::time::Duration::ZERO);
         }
     }
     sink.clear();

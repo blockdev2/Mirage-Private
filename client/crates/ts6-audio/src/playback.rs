@@ -381,7 +381,17 @@ fn supervise(
     // One warning per outage, not one per attempt.
     let mut warned = false;
     let mut ticks: u32 = 0;
+    let (mut logged_at, mut logged_frames) = (Instant::now(), 0);
     while !stop.load(Ordering::Relaxed) {
+        if logged_at.elapsed() >= Duration::from_secs(10) {
+            let now = shared.frames.load(Ordering::Relaxed);
+            tracing::info!(
+                frames = now.wrapping_sub(logged_frames),
+                open = open.is_some(),
+                "playback, last 10 s"
+            );
+            (logged_at, logged_frames) = (Instant::now(), now);
+        }
         if let Some((_, name)) = &open {
             let now = shared.frames.load(Ordering::Relaxed);
             if now != seen {

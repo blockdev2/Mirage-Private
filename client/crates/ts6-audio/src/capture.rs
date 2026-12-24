@@ -336,7 +336,17 @@ fn supervise(
     let mut seen = 0;
     let mut seen_at = Instant::now();
     let mut checked_at = Instant::now();
+    let (mut logged_at, mut logged_beat) = (Instant::now(), 0);
     while !stop.load(Ordering::Relaxed) {
+        if logged_at.elapsed() >= Duration::from_secs(10) {
+            let now = beat.load(Ordering::Relaxed);
+            tracing::info!(
+                callbacks = now - logged_beat,
+                open = open.is_some(),
+                "microphone, last 10 s"
+            );
+            (logged_at, logged_beat) = (Instant::now(), now);
+        }
         if let Some((_, name)) = &open {
             let now = beat.load(Ordering::Relaxed);
             if now != seen {

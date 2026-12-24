@@ -4,6 +4,11 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Much more detail in the log file, above all on the sound of a screen share,
+  from its capture to the viewer. It no longer records the server address.
+
+## 0.2.16
+
 - **Pokes now show up**, and stay until you answer or close them.
 - **Private and server messages stay** when Mirage reconnects by itself.
 - A crash is now noted in the log file.

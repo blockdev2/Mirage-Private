@@ -759,6 +759,7 @@ impl App {
                 }
             }
             BridgeEvent::Chat(mut message) => {
+                tracing::info!(scope = ?message.scope, "message received");
                 // Channel messages carry their channel; server-wide and
                 // private ones carry none. Bridges that predate `scope` only
                 // sent channel messages.
@@ -3004,6 +3005,10 @@ impl App {
     /// Sets the messages a reconnection should bring back aside; anything else
     /// that ends a session forgets them.
     fn keep_personal_chat(&mut self) {
+        tracing::info!(
+            reconnecting = self.reconnect.is_some(),
+            "session ended or failed"
+        );
         if self.reconnect.is_none() {
             self.kept_chat = KeptChat::default();
             return;

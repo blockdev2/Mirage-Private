@@ -234,10 +234,33 @@ fn feed_sound(feed: &std::sync::Weak<SoundFeed>) {
             // The encoder and the bitrate it runs at, while sound is shared.
             let mut encoder = None;
             let mut frame = vec![0.0f32; ts6_audio::SoundEncoder::FRAME];
+            // Where a stutter would start on this side: a late turn, a slow send.
+            let (mut frames, mut max_burst) = (0u32, 0u32);
+            let (mut max_late, mut max_send) = (Duration::ZERO, Duration::ZERO);
+            let (mut last, mut since) = (Instant::now(), Instant::now());
             loop {
                 tick.tick().await;
                 let Some(feed) = feed.upgrade() else { break };
-                send_queued_sound(&feed, &mut encoder, &mut frame).await;
+                max_late = max_late.max(last.elapsed());
+                last = Instant::now();
+                let sent = send_queued_sound(&feed, &mut encoder, &mut frame).await;
+                max_send = max_send.max(last.elapsed());
+                frames += sent;
+                max_burst = max_burst.max(sent);
+                if since.elapsed() >= Duration::from_secs(5) {
+                    if frames > 0 {
+                        tracing::info!(
+                            frames,
+                            max_burst,
+                            max_tick_ms = max_late.as_millis() as u64,
+                            max_send_ms = max_send.as_millis() as u64,
+                            kbps = SOUND_KBPS.load(Ordering::Relaxed),
+                            "share sound encoder, last 5 s"
+                        );
+                    }
+                    (frames, max_burst, since) = (0, 0, Instant::now());
+                    (max_late, max_send) = (Duration::ZERO, Duration::ZERO);
+                }
             }
         }),
         Err(error) => tracing::warn!(%error, "stream sound runtime failed"),
@@ -250,12 +273,12 @@ async fn send_queued_sound(
     feed: &SoundFeed,
     encoder: &mut Option<(ts6_audio::SoundEncoder, u32)>,
     frame: &mut [f32],
-) {
+) -> u32 {
     let kbps = SOUND_KBPS.load(Ordering::Relaxed);
     let queue = ts6_audio::system_audio::system_audio();
     if kbps == 0 || !queue.is_on() {
         *encoder = None;
-        return;
+        return 0;
     }
     match encoder {
         Some((encoder, at)) if *at != kbps => {
@@ -269,19 +292,21 @@ async fn send_queued_sound(
             Err(error) => {
                 tracing::warn!(%error, "stream sound encoder unavailable");
                 SOUND_KBPS.store(0, Ordering::Relaxed);
-                return;
+                return 0;
             }
         },
     }
     let Some((encoder, _)) = encoder.as_mut() else {
-        return;
+        return 0;
     };
     let listeners = feed
         .listeners
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let mut frames = 0;
     while queue.take_frame(frame) {
+        frames += 1;
         let Ok(packet) = encoder.encode(frame) else {
             break;
         };
@@ -292,6 +317,7 @@ async fn send_queued_sound(
             };
         }
     }
+    frames
 }
 
 async fn run(

@@ -188,7 +188,7 @@ impl Session {
             end_reason: None,
         };
         session.wait_synced().await?;
-        tracing::info!(addr = %session.config.address, "connected and synced");
+        tracing::info!("connected and synced");
         Ok(session)
     }
 
