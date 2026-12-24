@@ -7,6 +7,8 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 - **Updates come from the repository's new address**, `pomishi/Mirage-Private`.
   Older versions still reach it through GitHub's redirect.
 
+## 0.2.17
+
 - Much more detail in the log file, above all on the sound of a screen share,
   from its capture to the viewer. It no longer records the server address.
 
