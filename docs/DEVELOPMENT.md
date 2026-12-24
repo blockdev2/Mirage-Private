@@ -137,7 +137,7 @@ Repository files do not configure hosted settings. Before public launch, the own
 
 1. Set the real repository URL and confirm maintainers and a private conduct-reporting channel. No CODEOWNERS is created because no owner identities are verified.
 2. Enable and test private vulnerability reporting, secret scanning, push protection, and dependency alerts where available. Review historical token-like samples and personal paths privately; rotate real credentials before deciding whether authorized history remediation is needed.
-3. Run the supplied workflows on GitHub and then require their actual check names in a branch ruleset. Restrict direct pushes and force pushes; choose review requirements that the real maintainer team can meet.
+3. Run the supplied workflows on GitHub and then require their actual check names in a branch ruleset. Restrict force pushes and branch deletion; the owner works directly on main, so do not require pull requests.
 4. Require maintainer approval for untrusted workflow runs, keep token permissions read-only, and avoid privileged fork execution. Review dependency and action-pin updates manually.
 5. Add practical labels (`bug`, `enhancement`, `documentation`, `maintenance`, `good first issue`); do not put private vulnerabilities in public labels/issues.
 6. Resolve known advisories and review all resolved/native dependency licenses before distributing binaries. Define release tags, verified platforms/server versions, and release approval separately; no release workflow is supplied.

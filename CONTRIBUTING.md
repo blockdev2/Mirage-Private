@@ -6,18 +6,19 @@ This is an experimental Windows client. Start with the [README](README.md), [arc
 
 Write first-party comments, tests, logs, documentation, issues, pull requests, and commit messages in English. Native desktop end-user text may use professional Brazilian Portuguese, consistently with AGENTS.md. Preserve protocol identifiers and third-party legal notices. Every technical claim needs code, configuration, an official source, or an executed check. Describe uncertainty explicitly. AI-assisted contributions follow [AGENTS.md](AGENTS.md); contributors remain responsible for every submitted line.
 
-Follow [team integration](docs/TEAM_INTEGRATION.md): changes enter main through
-pull requests, and cross-branch consolidation requires explicit owner direction.
+Follow the [repository workflow](docs/TEAM_INTEGRATION.md): this repository keeps
+only `main` and `archive`, and maintainers and their agents work on main. Outside
+contributors open a pull request from a fork.
 Inspect current remote work first; colleagues may also have unpushed changes.
 
 ## Work and submit
 
-1. Branch from the current default branch using a descriptive name such as `fix/idle-gate` or `docs/setup` (`codex/` for agent-created branches).
+1. Work on an up-to-date `main`; do not create branches in this repository.
 2. Inspect affected modules and preserve public interfaces unless a breaking change is intentional and explained.
 3. Add regression tests for behavioral changes. Network and hardware tests are separate from offline tests; do not make ordinary CI depend on proprietary servers, microphones, or credentials.
 4. Run the checks in [development](docs/DEVELOPMENT.md). Review the diff for secrets, personal paths, accidental generated files, licensing changes, and documentation drift.
 5. Use a short imperative English commit subject; optional prefixes include `fix:`, `feat:`, `docs:`, and `ci:`. Do not invent releases in the changelog.
-6. Open a focused PR using the template. Include actual checks/results, compatibility impact, security implications, related issues, and documentation changes. Failed or unavailable checks must be visible.
+6. Run the checks before pushing, since CI runs after it on main. In a pull request from a fork, use the template. Include actual checks/results, compatibility impact, security implications, related issues, and documentation changes. Failed or unavailable checks must be visible.
 7. Respond to review with the reason for the chosen solution and fresh verification after substantive changes. First-time contributions and questions are welcome.
 
 ## Acceptance and risk-based review

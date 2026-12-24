@@ -8,9 +8,9 @@ Read ignored `AGENTS.local.md`, when present, for this checkout's local assignme
 
 If an ignored `AGENTS.local.md` exists in this checkout, read it for local task
 context. Never publish its workstation-specific content. The shared
-[team integration policy](docs/TEAM_INTEGRATION.md) requires topic branches and
-pull requests; never update main directly or consolidate competing team work
-without the owner's explicit integration authorization.
+[repository workflow](docs/TEAM_INTEGRATION.md) keeps only two branches: `main`,
+the single source that changes, and `archive`, for old work and backups. Do not
+create other branches. Commits go to main; pushing still needs authorization.
 
 Protocol research references and their evidence limits are recorded in
 [the TeamSpeak Go review](docs/protocol-reference-teamspeak-go.md).
