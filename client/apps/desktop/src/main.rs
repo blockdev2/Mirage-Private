@@ -36,6 +36,7 @@ fn main() -> eframe::Result {
         }
         instance::Outcome::TooMany => return Ok(()),
     };
+    log_crashes();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(instance::window_title(instance.slot))
@@ -56,4 +57,19 @@ fn main() -> eframe::Result {
     )
     // Held until here: the lock belongs to the window's whole life.
     .inspect(|_| drop(instance))
+}
+
+/// Writes where a crash happened to the log: the window has no console, so it
+/// would otherwise just vanish. The message is left out, as it can quote what
+/// the program was handling.
+fn log_crashes() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()));
+        let thread = std::thread::current();
+        tracing::error!(thread = thread.name(), ?at, "Mirage crashed");
+        previous(info);
+    }));
 }

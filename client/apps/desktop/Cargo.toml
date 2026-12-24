@@ -6,6 +6,7 @@ license.workspace = true
 description = "Native Windows desktop frontend for the ts6-bridge WebSocket service"
 
 [dependencies]
+tracing = "0.1"
 eframe = "0.37.0"
 egui = "0.37.0"
 egui_extras = { version = "0.37.0", features = ["file", "image", "gif", "webp"] }

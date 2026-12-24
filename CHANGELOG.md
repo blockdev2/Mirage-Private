@@ -4,6 +4,12 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- **Pokes now show up**, and stay until you answer or close them.
+- **Private and server messages stay** when Mirage reconnects by itself.
+- A crash is now noted in the log file.
+
+## 0.2.15
+
 - **The sound of a screen share no longer cuts out** every couple of seconds:
   it does not wait for large pictures to be sent any more.
 - Large pictures leave in smaller bursts, which disturb the call less.
