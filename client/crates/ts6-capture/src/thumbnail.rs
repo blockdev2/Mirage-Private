@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
 use windows_capture::monitor::Monitor;
 
 /// `PW_RENDERFULLCONTENT`: also draws GPU-composed content (browsers, games).
@@ -152,6 +152,8 @@ unsafe fn copy_scaled(
                     }
                     // A window is painted at its own size first; only then can
                     // it be scaled down.
+                    // A program that hangs would hang this thread with it.
+                    Some(hwnd) if IsHungAppWindow(hwnd).as_bool() => false,
                     Some(hwnd) => {
                         let source = CreateCompatibleDC(Some(screen));
                         let source_bitmap =

@@ -294,6 +294,9 @@ pub enum Command {
         #[serde(default)]
         sound_kbps: Option<u32>,
     },
+    /// Internal: the sound of a share being started is ready, or cannot be.
+    #[serde(skip)]
+    ShareSound(Result<crate::ShareSound, String>),
     /// Stop sharing.
     ShareStop,
     /// Changes the running share's quality (`light` … `max`) without
@@ -339,6 +342,7 @@ impl std::fmt::Debug for Command {
             Self::StopWatching { .. } => "StopWatching",
             Self::StreamWorker { .. } => "StreamWorker",
             Self::ShareStart { .. } => "ShareStart",
+            Self::ShareSound(_) => "ShareSound",
             Self::ShareStop => "ShareStop",
             Self::ShareQuality { .. } => "ShareQuality",
             Self::ShareWorker(_) => "ShareWorker",
@@ -406,6 +410,7 @@ impl Command {
             Self::StopWatching { .. } => "stop_watching",
             Self::StreamWorker { .. } => return None,
             Self::ShareStart { .. } => "share_start",
+            Self::ShareSound(_) => "share_sound",
             Self::ShareStop => "share_stop",
             Self::ShareQuality { .. } => "share_quality",
             Self::ShareWorker(..) => return None,

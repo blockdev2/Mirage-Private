@@ -145,6 +145,42 @@ pub struct Session {
     end_reason: Option<String>,
 }
 
+/// How long the handshake and the first lists may take.
+const SYNC_LIMIT: Duration = Duration::from_secs(20);
+/// How long raising the identity level may take before giving up.
+const LEVEL_LIMIT: Duration = Duration::from_secs(600);
+
+/// A repeated argument starts another `|` separated item, which is how the
+/// server takes a list (`permget permsid=a|permsid=b`).
+fn build_command(name: &str, args: &[(&str, String)]) -> OutCommand {
+    let mut cmd = OutCommand::new(Direction::C2S, Flags::empty(), PacketType::Command, name);
+    let mut item: Vec<&str> = Vec::new();
+    for (key, value) in args {
+        if item.contains(key) {
+            cmd.start_new_part();
+            item.clear();
+        }
+        item.push(key);
+        cmd.write_arg(key, value);
+    }
+    cmd
+}
+
+#[cfg(test)]
+mod command_tests {
+    #[test]
+    fn a_repeated_argument_is_sent_as_a_list() {
+        let bytes = |args: &[(&str, String)]| {
+            let packet = super::build_command("permget", args).into_packet();
+            String::from_utf8_lossy(packet.content()).into_owned()
+        };
+        let list = [("permsid", "a".to_owned()), ("permsid", "b".to_owned())];
+        assert_eq!(bytes(&list), "permget permsid=a|permsid=b");
+        let one = [("cid", "1".to_owned()), ("cpw", "x y".to_owned())];
+        assert_eq!(bytes(&one), "permget cid=1 cpw=x\\sy");
+    }
+}
+
 impl Session {
     /// Open the connection and return only once the server pushed its initial
     /// state (the library's `connect()` returns before the handshake completes).
@@ -195,7 +231,7 @@ impl Session {
     /// Wait for the initial bookkeeping, then keep draining until the server goes
     /// quiet (channel/client lists arrive as a burst right after `initserver`).
     async fn wait_synced(&mut self) -> Result<()> {
-        let hard_deadline = Instant::now() + Duration::from_secs(20);
+        let mut hard_deadline = Instant::now() + SYNC_LIMIT;
 
         // 1. The handshake is done when the first book event arrives.
         loop {
@@ -207,6 +243,16 @@ impl Session {
             };
             match item {
                 StreamItem::BookEvents(_) => break,
+                // Raising the identity level can take minutes, and it is not
+                // the server that is slow.
+                StreamItem::IdentityLevelIncreasing(level) => {
+                    hard_deadline = Instant::now() + LEVEL_LIMIT;
+                    self.buffer(StreamItem::IdentityLevelIncreasing(level));
+                }
+                StreamItem::IdentityLevelIncreased => {
+                    self.save_identity();
+                    hard_deadline = Instant::now() + SYNC_LIMIT;
+                }
                 other => self.buffer(other),
             }
         }
@@ -234,6 +280,18 @@ impl Session {
                 Ok(Some(Err(_))) => return Ok(()),
                 Ok(Some(Ok(item))) => self.buffer(item),
             }
+        }
+    }
+
+    /// Keeps a raised identity level, so the next connection does not have to
+    /// compute it again.
+    fn save_identity(&self) {
+        let Some(identity) = self.con.get_options().get_identity() else {
+            return;
+        };
+        match crate::identity::save(&self.config.identity_file, identity) {
+            Ok(()) => tracing::info!("saved the raised identity level"),
+            Err(error) => tracing::warn!("could not save the identity: {error:#}"),
         }
     }
 
@@ -556,10 +614,7 @@ impl Session {
         name: &str,
         args: &[(&str, String)],
     ) -> Result<MessageHandle> {
-        let mut cmd = OutCommand::new(Direction::C2S, Flags::empty(), PacketType::Command, name);
-        for (key, value) in args {
-            cmd.write_arg(key, value);
-        }
+        let cmd = build_command(name, args);
         let handle = cmd.send_with_result(&mut self.con)?;
         tracing::debug!(command = name, ?handle, "sent command");
         Ok(handle)
@@ -599,6 +654,12 @@ impl Session {
                     }
                 }
                 StreamItem::Audio(packet) => self.pending.push_back(Item::Audio(packet)),
+                // The result will never come, and the frontend must hear of it.
+                StreamItem::DisconnectedTemporarily(reason) => {
+                    tracing::warn!(?reason, "temporarily disconnected");
+                    self.pending.push_back(Item::Reconnecting);
+                    return Err(anyhow!("connection lost while awaiting `{name}`"));
+                }
                 other => {
                     if let Some(item) = file_item(other) {
                         self.pending.push_back(item);

@@ -33,6 +33,6 @@ Use the bug/feature issue templates. Bugs need sanitized reproduction steps, too
 
 ## Releases and compatibility
 
-There is no established release history or supported stable line. Before a first tagged release, review [publication blockers](docs/AUDIT.md), choose verified platform/server compatibility, and produce a complete dependency/license inventory. Recommended practice is semantic versioning with explicit pre-1.0 breaking-change notes, migration guidance, and deprecation notices before removals where practical. This is guidance, not a release schedule or support promise. Record substantive changes under Unreleased until an actual release is made.
+Releases are published from `v*` tags; see [releasing](docs/RELEASING.md). Only the newest one is maintained. Use semantic versioning with explicit pre-1.0 breaking-change notes, and record substantive changes under Unreleased until a release is made.
 
 Triage issues as bugs, features, documentation, security (private), or maintenance. Labels, required reviews, and branch protection require administrator configuration; see [maintainer setup](docs/DEVELOPMENT.md#github-administration).

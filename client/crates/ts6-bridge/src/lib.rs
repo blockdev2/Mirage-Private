@@ -235,8 +235,10 @@ fn browser_allowed(headers: &HeaderMap, port: u16) -> bool {
         None => true,
         Some(origin) => origin.to_str().is_ok_and(|origin| {
             hosts.iter().any(|host| origin == format!("http://{host}"))
-                || origin == "http://127.0.0.1:5174"
-                || origin == "http://localhost:5174"
+                // The Vite server of the web UI, only while developing: in a
+                // release any local page could be listening on that port.
+                || ((cfg!(debug_assertions) || std::env::var_os("MIRAGE_DEV_UI").is_some())
+                    && (origin == "http://127.0.0.1:5174" || origin == "http://localhost:5174"))
         }),
     }
 }
@@ -526,6 +528,8 @@ async fn session_task(
     let mut sharer: Option<share_media::ShareWorker> = None;
     // The computer's sound while a share sends it (process loopback, Windows).
     let mut share_sound: Option<ShareSound> = None;
+    // A share waiting for that sound to start.
+    let mut pending_share: Option<PendingShare> = None;
     let mut own_channel: Option<u64> = None;
     let mut engine = audio::AudioEngine::new();
     let mut config = audio::AudioConfig::default();
@@ -592,6 +596,9 @@ async fn session_task(
                                     );
                                     streams.reset();
                                     // Our stream belongs to the channel we left.
+                                    if cancel_pending_share(&mut pending_share) {
+                                        publish_share(&events, "stopped", None, 0);
+                                    }
                                     let actions = share.stop(std::time::Instant::now());
                                     share_actions(
                                         actions,
@@ -767,6 +774,8 @@ async fn session_task(
             viewers = Viewers::default();
             share.reset();
             sharer = None;
+            share_sound = None;
+            cancel_pending_share(&mut pending_share);
             publish_share(&events, "stopped", None, 0);
             stream_media::frame::close_all();
             engine.stop();
@@ -816,54 +825,69 @@ async fn session_task(
                 audio,
                 sound_kbps,
             }) => {
-                let own = session.as_ref().and_then(own_client_id);
-                let actions = match own {
-                    Some(own) => {
-                        // A window wins over a monitor when both are named.
-                        let source = match window {
-                            Some(handle) => share_media::CaptureSource::Window(handle),
-                            None => share_media::CaptureSource::Monitor(monitor),
-                        };
-                        // Unknown names fall back to the default preset.
-                        let quality =
-                            protocol::share_quality(quality.as_deref(), custom).unwrap_or_default();
-                        // Stream sound is best effort: where the system cannot
-                        // capture it the share goes ahead without sound.
-                        // The old capture goes first: ending it turns off the
-                        // queue the new one feeds.
-                        share_sound = None;
-                        let audio = audio
-                            && match ShareSound::start(source) {
-                                Ok(started) => {
-                                    share_sound = Some(started);
-                                    true
-                                }
-                                Err(reason) => {
-                                    log(
-                                        &events,
-                                        "warn",
-                                        format!("stream sound unavailable: {reason}"),
-                                    );
-                                    false
-                                }
-                            };
-                        share_media::SOUND_KBPS.store(
-                            if audio {
-                                sound_kbps.unwrap_or(share_media::DEFAULT_SOUND_KBPS)
-                            } else {
-                                0
-                            },
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        share.start(own, source, quality, audio, std::time::Instant::now())
-                    }
-                    None => vec![share::Action::Publish {
-                        state: "failed",
-                        reason: Some("offline"),
-                        viewers: 0,
-                    }],
+                // A window wins over a monitor when both are named.
+                let source = match window {
+                    Some(handle) => share_media::CaptureSource::Window(handle),
+                    None => share_media::CaptureSource::Monitor(monitor),
                 };
-                share_actions(actions, session.as_mut(), &mut sharer, &events, &internal);
+                // Unknown names fall back to the default preset.
+                let quality =
+                    protocol::share_quality(quality.as_deref(), custom).unwrap_or_default();
+                let start = PendingShare {
+                    source,
+                    quality,
+                    sound_kbps,
+                    cancelled: false,
+                };
+                if pending_share.is_some() {
+                    // The first request is still starting its sound.
+                } else if audio && share.is_idle() && session.is_some() {
+                    // Starting the sound can take seconds: not on this loop,
+                    // which carries the voice.
+                    share_sound = None;
+                    pending_share = Some(start);
+                    publish_share(&events, "starting", None, 0);
+                    let done = internal.clone();
+                    std::thread::spawn(move || {
+                        let sound = ShareSound::start(source);
+                        let _ = done.blocking_send(Command::ShareSound(sound));
+                    });
+                } else {
+                    // A share already running keeps the sound it has.
+                    let actions = begin_share(&mut share, session.as_ref(), &start, false);
+                    share_actions(actions, session.as_mut(), &mut sharer, &events, &internal);
+                }
+                None
+            }
+            Some(Command::ShareSound(sound)) => {
+                if let Some(start) = pending_share.take().filter(|start| !start.cancelled) {
+                    // Stream sound is best effort: where the system cannot
+                    // capture it the share goes ahead without sound.
+                    let audio = match sound {
+                        Ok(started) => {
+                            share_sound = Some(started);
+                            true
+                        }
+                        Err(reason) => {
+                            log(
+                                &events,
+                                "warn",
+                                format!("stream sound unavailable: {reason}"),
+                            );
+                            false
+                        }
+                    };
+                    share_media::SOUND_KBPS.store(
+                        if audio {
+                            start.sound_kbps.unwrap_or(share_media::DEFAULT_SOUND_KBPS)
+                        } else {
+                            0
+                        },
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let actions = begin_share(&mut share, session.as_ref(), &start, audio);
+                    share_actions(actions, session.as_mut(), &mut sharer, &events, &internal);
+                }
                 None
             }
             Some(Command::ShareQuality {
@@ -888,6 +912,9 @@ async fn session_task(
                 None
             }
             Some(Command::ShareStop) => {
+                if cancel_pending_share(&mut pending_share) {
+                    publish_share(&events, "stopped", None, 0);
+                }
                 let actions = share.stop(std::time::Instant::now());
                 share_actions(actions, session.as_mut(), &mut sharer, &events, &internal);
                 None
@@ -900,8 +927,11 @@ async fn session_task(
             }
             other => other,
         };
+        // Deafened means the streams being watched too: the server only stops
+        // the voices.
+        ts6_audio::set_deafened(engine.mute.wanted().1);
         // The computer's sound follows the share: off as soon as none is running.
-        if share.is_idle() && share_sound.is_some() {
+        if share.is_idle() && pending_share.is_none() && share_sound.is_some() {
             share_sound = None;
             share_media::SOUND_KBPS.store(0, std::sync::atomic::Ordering::Relaxed);
         }
@@ -927,6 +957,8 @@ async fn session_task(
                 viewers = Viewers::default();
                 share.reset();
                 sharer = None;
+                share_sound = None;
+                cancel_pending_share(&mut pending_share);
                 own_channel = None;
                 stream_media::frame::close_all();
             }
@@ -1025,9 +1057,48 @@ fn stream_actions(
     }
 }
 
+/// A share asked for, while its sound starts.
+struct PendingShare {
+    source: share_media::CaptureSource,
+    quality: share_media::Quality,
+    sound_kbps: Option<u32>,
+    /// Stopped before the sound was ready.
+    cancelled: bool,
+}
+
+/// Whether a start was waiting; its sound is dropped when it arrives.
+fn cancel_pending_share(pending: &mut Option<PendingShare>) -> bool {
+    pending
+        .as_mut()
+        .is_some_and(|start| !std::mem::replace(&mut start.cancelled, true))
+}
+
+/// Starts the share in the registry, or reports why it cannot.
+fn begin_share(
+    share: &mut share::ShareRegistry,
+    session: Option<&Session>,
+    start: &PendingShare,
+    audio: bool,
+) -> Vec<share::Action> {
+    match session.and_then(own_client_id) {
+        Some(own) => share.start(
+            own,
+            start.source,
+            start.quality,
+            audio,
+            std::time::Instant::now(),
+        ),
+        None => vec![share::Action::Publish {
+            state: "failed",
+            reason: Some("offline"),
+            viewers: 0,
+        }],
+    }
+}
+
 /// Captures the sound of a share while alive: everything but Mirage for a
 /// screen, only the window's program for a window; the share worker reads it from `ts6_audio::system_audio`.
-struct ShareSound {
+pub struct ShareSound {
     #[cfg(windows)]
     _capture: ts6_audio::loopback::Loopback,
 }
@@ -1715,6 +1786,7 @@ async fn apply_command(
         | Command::StopWatching { .. }
         | Command::StreamWorker { .. }
         | Command::ShareStart { .. }
+        | Command::ShareSound(_)
         | Command::ShareStop
         | Command::ShareQuality { .. }
         | Command::ShareWorker(_) => {}
@@ -1771,7 +1843,7 @@ pub fn serve_blocking_without_ui(port: u16) -> anyhow::Result<()> {
             // The WebRTC driver logs every failed send from a virtual network
             // adapter as an error, several times a second and with addresses:
             // that buries the useful lines and puts addresses in the log.
-            "warn,ts6_bridge=info,ts6_core=info,ts6_audio=info,ts6_capture=info,ts6_input=info,ts6_stream=info,ts6_desktop=info,webrtc::peer_connection::driver=off",
+            "warn,ts6_bridge=info,ts6_core=info,ts6_audio=info,ts6_capture=info,ts6_input=info,ts6_stream=info,ts6_desktop=info,webrtc::peer_connection::driver=off,rtc::peer_connection::handler=error",
         );
     }
     init_logging("warn");

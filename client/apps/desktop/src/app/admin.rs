@@ -462,6 +462,8 @@ pub(super) struct Panel {
     permissions: Vec<Row>,
     permissions_loaded: bool,
     bans: Vec<Row>,
+    /// `None` until the server answered; the error when it would not.
+    bans_state: Option<Result<(), String>>,
     filter: String,
     new_name: String,
     new_value: i32,
@@ -541,6 +543,8 @@ pub(super) struct Admin {
     /// not give a usable value for that permission.
     own_values: HashMap<String, Option<i32>>,
     own_requested: HashSet<String>,
+    /// Our channel and channel group when those permissions were asked for.
+    own_context: Option<(u64, u64)>,
 }
 
 fn field(row: &Row, key: &str) -> String {
@@ -674,6 +678,7 @@ impl App {
         self.admin.next += 1;
         self.admin.pending.insert(request_id.clone(), purpose);
         self.send(Command::Admin {
+            session_id: self.status.session_id.clone().unwrap_or_default(),
             request_id,
             action,
             args,
@@ -822,7 +827,7 @@ impl App {
         self.admin_send(Purpose::Edited(write.kind, write.group, text), action, args);
     }
 
-    fn toast(&mut self, text: impl Into<String>, error: bool) {
+    pub(super) fn toast(&mut self, text: impl Into<String>, error: bool) {
         self.admin.toast = Some(Toast {
             text: text.into(),
             error,
@@ -888,6 +893,11 @@ impl App {
                     if empty_list =>
                 {
                     self.fill(purpose, Vec::new());
+                }
+                Purpose::Bans => {
+                    if let Some(panel) = self.admin.panel.as_mut() {
+                        panel.bans_state = Some(Err(text));
+                    }
                 }
                 _ => self.toast(text, true),
             }
@@ -1025,6 +1035,7 @@ impl App {
             Purpose::Bans => {
                 if let Some(panel) = self.admin.panel.as_mut() {
                     panel.bans = rows;
+                    panel.bans_state = Some(Ok(()));
                 }
             }
             Purpose::DialogGroups => {
@@ -1140,6 +1151,11 @@ impl App {
 
     /// Opens the groups, permissions and bans window.
     pub(super) fn open_admin_window(&mut self) {
+        // A change of server group shows up nowhere else, and a question that
+        // failed before deserves another try.
+        if !self.admin.own_requested.is_empty() {
+            self.refresh_own_permissions();
+        }
         self.admin.panel = Some(Panel {
             tab: Tab::Overview,
             draft: None,
@@ -1150,6 +1166,7 @@ impl App {
             permissions: Vec::new(),
             permissions_loaded: false,
             bans: Vec::new(),
+            bans_state: None,
             filter: String::new(),
             new_name: String::new(),
             new_value: 1,
@@ -1191,6 +1208,17 @@ impl App {
 
     /// Dialogs and the toast; call once per frame.
     pub(super) fn admin_ui(&mut self, ctx: &egui::Context) {
+        // What we may do depends on the channel and the group in it.
+        let context = self.snapshot.as_ref().and_then(|snapshot| {
+            let me = snapshot.clients.iter().find(|c| c.is_self)?;
+            Some((me.channel_id, me.channel_group))
+        });
+        if context.is_some() && context != self.admin.own_context {
+            let changed = self.admin.own_context.replace(context.unwrap_or_default());
+            if changed.is_some() && !self.admin.own_requested.is_empty() {
+                self.refresh_own_permissions();
+            }
+        }
         self.admin_dialogs(ctx);
         self.admin_window(ctx);
         self.admin_toast(ctx);
@@ -1230,7 +1258,21 @@ impl App {
         let Some(mut dialog) = self.admin.dialog.take() else {
             return;
         };
-        let mut keep = true;
+        // Acting on someone who is gone would hit whoever got their number.
+        let gone = match &dialog {
+            AdminDialog::Poke { client, name, .. }
+            | AdminDialog::Kick { client, name, .. }
+            | AdminDialog::Ban { client, name, .. } => self
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| !s.clients.iter().any(|c| c.id == *client && c.name == *name)),
+            _ => false,
+        };
+        if gone {
+            self.toast("A pessoa saiu do servidor.", true);
+            return;
+        }
+        let mut keep = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut send: Option<(Purpose, &'static str, Value)> = None;
         let mut join: Option<(u64, String)> = None;
         match &mut dialog {
@@ -2230,7 +2272,9 @@ impl App {
                                                 );
                                             }
                                         }
-                                        if ui.small_button("Remover").clicked() {
+                                        if confirm_button(ui, ("permission", &name), |ui, label| {
+                                            ui.small_button(label)
+                                        }) {
                                             self.plan_permission_write(
                                                 requests,
                                                 PermissionWrite {
@@ -2331,8 +2375,14 @@ fn bans_tab(
         requests.push((Purpose::Bans, "ban_list", json!({})));
     }
     ui.add_space(8.0);
-    if panel.bans.is_empty() {
-        ui.label(RichText::new("Ninguém está banido.").color(theme::TEXT_3));
+    let empty = match &panel.bans_state {
+        None => Some("Carregando…".to_string()),
+        Some(Err(error)) => Some(error.clone()),
+        Some(Ok(())) if panel.bans.is_empty() => Some("Ninguém está banido.".to_string()),
+        Some(Ok(())) => None,
+    };
+    if let Some(text) = empty {
+        ui.label(RichText::new(text).color(theme::TEXT_3));
         return;
     }
     egui::ScrollArea::vertical()
@@ -2373,8 +2423,9 @@ fn bans_tab(
                                 ui.label(RichText::new(facts).small().color(theme::TEXT_3));
                             });
                             if can_remove
-                                && theme::button(ui, "Remover", None, Tone::Secondary, 100.0)
-                                    .clicked()
+                                && confirm_button(ui, ("ban", id), |ui, label| {
+                                    theme::button(ui, label, None, Tone::Secondary, 100.0)
+                                })
                             {
                                 requests.push((
                                     Purpose::Done("Banimento removido."),
@@ -2388,6 +2439,30 @@ fn bans_tab(
                 ui.add_space(6.0);
             }
         });
+}
+
+/// A button for something that cannot be undone: the first click asks, a
+/// second one within a few seconds does it.
+fn confirm_button(
+    ui: &mut egui::Ui,
+    key: impl std::hash::Hash + std::fmt::Debug,
+    button: impl FnOnce(&mut egui::Ui, &str) -> egui::Response,
+) -> bool {
+    const WINDOW: f64 = 4.0;
+    let id = egui::Id::unique(("confirm", key));
+    let now = ui.input(|i| i.time);
+    let armed = ui
+        .data(|d| d.get_temp::<f64>(id))
+        .is_some_and(|since| now - since < WINDOW);
+    if !button(ui, if armed { "Confirmar?" } else { "Remover" }).clicked() {
+        return false;
+    }
+    if armed {
+        ui.data_mut(|d| d.remove::<f64>(id));
+    } else {
+        ui.data_mut(|d| d.insert_temp(id, now));
+    }
+    armed
 }
 
 /// How long a ban was set for, in words.

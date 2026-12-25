@@ -115,6 +115,7 @@ pub struct Strings {
     pub delete_profile_body: &'static str,
     pub delete: &'static str,
     pub clear_history_body: &'static str,
+    pub remove_server_body: &'static str,
     pub clear_confirm: &'static str,
     pub create_profile: &'static str,
     pub save_failed: &'static str,
@@ -310,7 +311,9 @@ pub struct Strings {
     pub output_unavailable: &'static str,
     pub system_default: &'static str,
     pub ptt_key: &'static str,
-    pub apply_audio: &'static str,
+    pub ptt_unbound: &'static str,
+    pub chat_files_channel_only: &'static str,
+    pub chat_files_channel_changed: &'static str,
     pub refresh_devices: &'static str,
     pub close: &'static str,
     pub edit_name: &'static str,
@@ -614,11 +617,12 @@ pub const PT: Strings = Strings {
     error_banned: "O servidor recusou a conexão: este endereço está bloqueado no momento, \
                    normalmente por tentativas de conexão em sequência. Aguarde alguns \
                    minutos antes de tentar de novo.",
-    error_clone: "Esta identidade ainda aparece conectada ao servidor, provavelmente de                   uma sessão que não foi encerrada. Aguarde alguns segundos e tente de novo.",
+    error_clone: "Esta identidade ainda aparece conectada ao servidor, provavelmente de \
+                  uma sessão que não foi encerrada. Aguarde alguns segundos e tente de novo.",
     error_password: "O servidor pediu uma senha que não foi aceita. Confira a senha e tente \
                      de novo.",
-    bridge_offline: "O serviço local do Mirage não está em execução (127.0.0.1:8787). Inicie o \
-                     ts6-bridge e tente de novo.",
+    bridge_offline: "O serviço local do Mirage não está respondendo. Feche o Mirage e abra \
+                     de novo.",
     bridge_offline_short: "Serviço local offline",
     ready_to_connect: "Pronto para conectar",
 
@@ -651,6 +655,7 @@ pub const PT: Strings = Strings {
     delete_profile_body: "O perfil será removido deste computador. Favoritos e histórico \
                           continuam salvos.",
     delete: "Excluir",
+    remove_server_body: "O histórico e as conversas guardadas deste servidor serão apagados deste computador.",
     clear_history_body: "O histórico será apagado deste computador. Seus favoritos não são \
                          afetados.",
     clear_confirm: "Limpar",
@@ -848,7 +853,9 @@ pub const PT: Strings = Strings {
     output_unavailable: "Nenhuma saída de áudio abriu: você não vai ouvir ninguém. Escolha outra em Ajustes, Áudio.",
     system_default: "Padrão do sistema",
     ptt_key: "Tecla push-to-talk",
-    apply_audio: "Aplicar áudio",
+    ptt_unbound: "Tecla não reconhecida: o microfone fica fechado.",
+    chat_files_channel_only: "Arquivos vão só para o canal. Escolha o canal ou remova os arquivos.",
+    chat_files_channel_changed: "Você mudou de canal: os arquivos que faltavam não foram enviados.",
     refresh_devices: "Atualizar dispositivos",
     close: "Fechar",
     edit_name: "Editar nome",
@@ -869,7 +876,7 @@ pub const PT: Strings = Strings {
     page_about: "Sobre",
     lead_profile: "Como você aparece para as outras pessoas.",
     lead_audio: "Dispositivos, quando o microfone transmite e como a sua voz é tratada.",
-    lead_updates: "Mantenha o Mirage em dia. Nada é baixado sem você pedir.",
+    lead_updates: "Mantenha o Mirage em dia.",
     lead_about: "A versão que você está usando e as ferramentas para investigar um problema.",
     profile_note: "Seu nome e sua foto ficam salvos neste computador e vão para o servidor quando você entra.",
     group_devices: "Dispositivos",

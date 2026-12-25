@@ -118,7 +118,5 @@ GitHub, and not a signed binary.
   Signing (about US$10/month). `pack_installer.ps1 -SignParams` forwards the
   signing command to `vpk`. Signing improves the warning over time; it does not
   remove it on day one.
-- **A first published release.** Nothing has been published; the updater is
-  idle until a `v*` release exists in the feed repository.
 - **Update channel for pre-releases** (the nightly build is deliberately not
   an update source).

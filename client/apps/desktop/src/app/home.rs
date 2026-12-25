@@ -71,6 +71,12 @@ pub(super) enum Dialog {
     },
     DeleteProfile(String),
     ClearHistory,
+    /// Asks before forgetting a server and its conversations.
+    RemoveServer {
+        address: String,
+        name: String,
+        saved: bool,
+    },
 }
 
 /// Pending change to a profile photo inside the profile dialog.
@@ -1462,7 +1468,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.set_width(half);
                         // Never written to disk.
-                        labeled_input(
+                        let typed = labeled_input(
                             ui,
                             t.server_password_hint,
                             &mut self.password,
@@ -1470,9 +1476,19 @@ impl App {
                             128,
                             true,
                         );
+                        if typed.changed() {
+                            self.password_address = normalize_address(&self.address);
+                        }
                     });
                 }
             });
+        }
+
+        // A password never follows to another address.
+        if !self.password.is_empty()
+            && (!self.show_password || self.password_address != normalize_address(&self.address))
+        {
+            self.password.clear();
         }
 
         // One line of feedback, the most pressing first.
@@ -1937,7 +1953,9 @@ impl App {
         let password = if self.auto_connecting {
             self.session_password.clone()
         } else {
-            let typed = non_empty(&self.password);
+            let typed = non_empty(&self.password).filter(|_| {
+                self.show_password && self.password_address == normalize_address(&address)
+            });
             self.session_password = typed.clone();
             typed
         };
@@ -1982,24 +2000,35 @@ impl App {
                 self.selected_favorite =
                     self.store.favorite_for(&self.address).map(|f| f.id.clone());
             }
-            RowAction::Remove => {
-                self.store.remove_history(address);
-                self.store.save();
+            RowAction::Remove | RowAction::RemoveSaved => {
+                self.dialog = Some(Dialog::RemoveServer {
+                    address: address.to_owned(),
+                    name: name.to_owned(),
+                    saved: matches!(action, RowAction::RemoveSaved),
+                });
             }
-            RowAction::RemoveSaved => {
-                let key = normalize_address(address);
-                self.presence.remove(&key);
-                self.store.remove_saved_server(address);
-                self.store.save();
-                self.cached_open_channels.remove(&key);
-                if self
-                    .cached_chat
-                    .as_ref()
-                    .is_some_and(|chat| chat.address == key)
-                {
-                    self.cached_chat = None;
-                }
-            }
+        }
+    }
+
+    /// Forgets a server's history and conversations, and with `saved` the
+    /// favorite too.
+    fn remove_server(&mut self, address: &str, saved: bool) {
+        if !saved {
+            self.store.remove_history(address);
+            self.store.save();
+            return;
+        }
+        let key = normalize_address(address);
+        self.presence.remove(&key);
+        self.store.remove_saved_server(address);
+        self.store.save();
+        self.cached_open_channels.remove(&key);
+        if self
+            .cached_chat
+            .as_ref()
+            .is_some_and(|chat| chat.address == key)
+        {
+            self.cached_chat = None;
         }
     }
 
@@ -2435,6 +2464,35 @@ impl App {
                     });
                 });
             }
+            Dialog::RemoveServer {
+                address,
+                name,
+                saved,
+            } => {
+                let title = if *saved {
+                    t.menu_remove_server
+                } else {
+                    t.menu_remove_history
+                };
+                dialog_window(ctx, title, |ui| {
+                    ui.label(
+                        RichText::new(name.as_str()).font(FontId::new(15.0, theme::semibold())),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(t.remove_server_body).color(theme::TEXT_2));
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if theme::button(ui, t.delete, None, Tone::Danger, 110.0).clicked() {
+                            self.remove_server(address, *saved);
+                            keep = false;
+                        }
+                        if theme::button(ui, t.cancel, None, Tone::Secondary, 110.0).clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+            }
             Dialog::ClearHistory => {
                 dialog_window(ctx, t.clear_history, |ui| {
                     ui.label(RichText::new(t.clear_history_body).color(theme::TEXT_2));
@@ -2452,6 +2510,17 @@ impl App {
                     });
                 });
             }
+        }
+        // The first profile is needed to use the app.
+        let needed = matches!(
+            &dialog,
+            Dialog::Profile {
+                first_run: true,
+                ..
+            }
+        );
+        if !needed && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep = false;
         }
         if let Some(next) = replace {
             self.dialog = Some(next);

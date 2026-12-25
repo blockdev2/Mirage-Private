@@ -301,7 +301,7 @@ impl Media {
             tokio::spawn(async move {
                 let saved = tokio::time::timeout(
                     TRANSFER_TIMEOUT,
-                    receive(stream, size, MAX_ATTACHMENT_BYTES, &cache),
+                    receive(stream, size, MAX_ATTACHMENT_BYTES, &cache, None),
                 )
                 .await
                 .ok()
@@ -326,9 +326,15 @@ impl Media {
         let done = done.clone();
         tokio::spawn(async move {
             let path = dir.join(name);
+            // An avatar is named by its MD5: anything else is not that picture,
+            // and would stay cached under its name.
+            let md5 = match &target {
+                Target::Avatar { hash, .. } => Some(hash.clone()),
+                _ => None,
+            };
             let saved = tokio::time::timeout(
                 TRANSFER_TIMEOUT,
-                receive(stream, size, MAX_MEDIA_BYTES, &path),
+                receive(stream, size, MAX_MEDIA_BYTES, &path, md5.as_deref()),
             )
             .await
             .ok()
@@ -381,6 +387,11 @@ impl Media {
 
     /// Starts publishing our avatar: the server answers with an upload stream.
     pub fn start_upload(&mut self, session: &mut Session, file: &Path) -> anyhow::Result<()> {
+        refuse_private(file)?;
+        let size = std::fs::metadata(file)?.len();
+        if size > MAX_MEDIA_BYTES {
+            anyhow::bail!("avatar file is larger than 2 MiB");
+        }
         let bytes = std::fs::read(file)?;
         if bytes.is_empty() || bytes.len() as u64 > MAX_MEDIA_BYTES {
             anyhow::bail!("avatar file is empty or larger than 2 MiB");
@@ -401,6 +412,7 @@ impl Media {
         file: &Path,
         request_id: String,
     ) -> anyhow::Result<()> {
+        refuse_private(file)?;
         let size = std::fs::metadata(file)?.len();
         if size == 0 || size > MAX_ATTACHMENT_BYTES {
             anyhow::bail!("attachments must be between 1 byte and 5 MB");
@@ -532,6 +544,19 @@ impl Media {
     }
 }
 
+/// The config folder holds the identity, which is a private key: it is never
+/// sent, whoever asks. Its logs may be, to report a problem.
+fn refuse_private(file: &Path) -> anyhow::Result<()> {
+    let file = std::fs::canonicalize(file)?;
+    let private = std::fs::canonicalize(ts6_core::config::default_config_dir());
+    if private.is_ok_and(|dir| file.starts_with(dir))
+        && file.extension().is_none_or(|ext| ext != "log")
+    {
+        anyhow::bail!("files of the settings folder are not sent");
+    }
+    Ok(())
+}
+
 /// A short unique token for attachment names (time plus a process counter).
 fn unique_token() -> String {
     static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -564,6 +589,7 @@ async fn receive(
     size: u64,
     limit: u64,
     path: &Path,
+    md5: Option<&str>,
 ) -> std::io::Result<()> {
     if size == 0 || size > limit {
         return Err(std::io::Error::other("unexpected media size"));
@@ -573,10 +599,14 @@ async fn receive(
     if bytes.len() as u64 != size {
         return Err(std::io::Error::other("short transfer"));
     }
+    if md5.is_some_and(|md5| !md5.eq_ignore_ascii_case(&avatar_flag(&bytes))) {
+        return Err(std::io::Error::other("the picture does not match its hash"));
+    }
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let temporary = path.with_extension("part");
+    // Two transfers may fetch the same picture at once.
+    let temporary = path.with_extension(format!("{}.part", unique_token()));
     tokio::fs::write(&temporary, &bytes).await?;
     tokio::fs::rename(&temporary, path).await
 }
@@ -633,7 +663,8 @@ async fn fetch(url: &str, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let temporary = path.with_extension("part");
+    // Two transfers may fetch the same picture at once.
+    let temporary = path.with_extension(format!("{}.part", unique_token()));
     tokio::fs::write(&temporary, &bytes).await?;
     tokio::fs::rename(&temporary, path).await?;
     Ok(())

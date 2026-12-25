@@ -39,5 +39,5 @@ pub use codec::{
 pub use devices::DeviceInfo;
 pub use meter::RmsMeter;
 pub use mixer::Mixer;
-pub use playback::{start_playback, Monitor, Playback};
+pub use playback::{set_deafened, start_playback, Monitor, Playback};
 pub use tone::ToneSource;

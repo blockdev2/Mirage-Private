@@ -5,10 +5,19 @@ import { ConnectOverlay } from "./components/ConnectOverlay";
 import { EventConsole } from "./components/EventConsole";
 import { TitleBar } from "./components/TitleBar";
 import { useBridge } from "./useBridge";
+import { useRef } from "react";
 
 export default function App() {
   const bridge = useBridge();
   const speaking = bridge.audio?.speaking ?? [];
+  // A disconnected status carries no address, so the last one is kept.
+  const last = useRef<{ address: string; nickname?: string } | null>(null);
+  if (bridge.status.address) {
+    last.current = {
+      address: bridge.status.address,
+      nickname: bridge.status.nickname ?? undefined,
+    };
+  }
 
   return (
     <div className="app">
@@ -18,10 +27,7 @@ export default function App() {
         socket={bridge.socket}
         onDisconnect={() => bridge.send({ op: "disconnect" })}
         onReconnect={() =>
-          bridge.send({
-            op: "connect",
-            address: bridge.status.address ?? "127.0.0.1:9987",
-          })
+          bridge.send({ op: "connect", ...(last.current ?? { address: "127.0.0.1:9987" }) })
         }
       />
 

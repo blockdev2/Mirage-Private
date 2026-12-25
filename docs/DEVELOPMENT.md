@@ -19,7 +19,7 @@ npm run build
 npm audit
 ```
 
-The build helper sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` for bundled libopus under CMake 4. Direct Cargo builds need the same environment setting. Select the six first-party packages explicitly with `cargo fmt -p ...`: `--all` also traverses local path dependencies and would reformat the vendored workspace. Clippy may emit upstream deprecation warnings; inspect the actual result rather than hiding warnings. The current first-party Clippy baseline is recorded in [AUDIT.md](AUDIT.md).
+The build helper sets `CMAKE_POLICY_VERSION_MINIMUM=3.5` for bundled libopus under CMake 4. Direct Cargo builds need the same environment setting. Select the eight first-party packages explicitly with `cargo fmt -p ...`: `--all` also traverses local path dependencies and would reformat the vendored workspace. Clippy may emit upstream deprecation warnings; inspect the actual result rather than hiding warnings. The current first-party Clippy baseline is recorded in [AUDIT.md](AUDIT.md).
 
 Rust tests cover codec/meter/resampling/mixing, state/configuration, key parsing/gating, bridge serialization, access policy, desktop components, and safety regressions. They do not prove real microphone quality, voice latency, server permissions, or cross-platform operation. After building the bridge, run `python scripts/smoke_bridge.py --binary client/target/debug/ts6-bridge.exe` from the repository root. This launches and stops only its own local bridge, checks HTTP and WebSocket boundaries, and sends no server-connect or audio commands.
 
@@ -57,7 +57,7 @@ The default private identity is `identity.json` inside that config directory. CL
 
 The native desktop embeds a bridge with no static-file fallback. Standalone bridge mode serves static files only from its resolved UI directory; an empty UI path does not fall back to the process working directory.
 
-For UI development, run the bridge and then `npm run dev` under `client/apps/ui`. Vite uses port 5174 and proxies `/ws` to `ws://127.0.0.1:8787`. Use the exact local URL displayed; only HTTP origins on localhost/127.0.0.1 at bridge port or 5174 are allowed. The Vite proxy target is fixed: change it deliberately if testing a different bridge port. Never expose the development server or bridge publicly.
+For UI development, run the bridge and then `npm run dev` under `client/apps/ui`. Vite uses port 5174 and proxies `/ws` to `ws://127.0.0.1:8787`. Use the exact local URL displayed; only HTTP origins on localhost/127.0.0.1 at bridge port are allowed, plus 5174 in debug builds (or with `MIRAGE_DEV_UI` set). The Vite proxy target is fixed: change it deliberately if testing a different bridge port. Never expose the development server or bridge publicly.
 
 ## Diagnostic CLI
 
@@ -119,8 +119,6 @@ The proprietary server is not distributed. Create an isolated local server using
 
 Use distinct protected identities for peers. Connect the listener before the speaker; historical beta13.1 tests observed zero received packets with the reverse ordering. Wait for the sender to confirm actual transmission before measuring deltas. Reset cumulative counters, exclude abandoned peers, and record the exact interval, server version, order, devices, and result. A tone proves transport/codec behavior, not real acoustic microphone quality.
 
-The legacy `v21-*.ps1` and `bridge-first.ps1` scripts are research helpers, not CI tests. Their receive timeout handling and process cleanup need further work: do not treat a timed-out `ReceiveAsync` as cancelled or start a second concurrent receive. Use them only on an isolated testbed with explicit process supervision. Do not infer a successful test from zero baseline traffic or a script's final exit status alone.
-
 ## Troubleshooting
 
 - Native Opus build fails under CMake 4: use `scripts/build.ps1`; confirm MSVC C++ tools and CMake are on PATH.
@@ -140,9 +138,9 @@ Repository files do not configure hosted settings. Before public launch, the own
 3. Run the supplied workflows on GitHub and then require their actual check names in a branch ruleset. Restrict force pushes and branch deletion; the owner works directly on main, so do not require pull requests.
 4. Require maintainer approval for untrusted workflow runs, keep token permissions read-only, and avoid privileged fork execution. Review dependency and action-pin updates manually.
 5. Add practical labels (`bug`, `enhancement`, `documentation`, `maintenance`, `good first issue`); do not put private vulnerabilities in public labels/issues.
-6. Resolve known advisories and review all resolved/native dependency licenses before distributing binaries. Define release tags, verified platforms/server versions, and release approval separately; no release workflow is supplied.
+6. Resolve known advisories and review all resolved/native dependency licenses before distributing binaries. Define verified platforms/server versions and release approval separately; releases are built by `.github/workflows/release.yml` (see [releasing](RELEASING.md)).
 
-The CI includes Windows build/test/lint/format, native capture probe lint/tests, harness unit tests, UI build/audit, repository policy checks, and Rust dependency audits for all three lockfiles. It has no deployment credentials or publishing steps. Gitleaks is a local pre-publication requirement; hosted secret scanning requires administrator setup. Hosted CI has not been executed merely by adding workflow files.
+The CI includes Windows build/test/lint/format, native capture probe lint/tests, harness unit tests, UI build/audit, repository policy checks, and Rust dependency audits for all three lockfiles. It has no deployment credentials or publishing steps; publishing is the separate release workflow. Gitleaks is a local pre-publication requirement; hosted secret scanning requires administrator setup.
 
 ## Live voice progress regression
 
@@ -256,7 +254,7 @@ check apply (fresh server, retries for the same-identity cooldown).
   older one; see "Local end-to-end test" in [releasing](RELEASING.md), which
   also lists the `vpk` environment variables that avoid Windows path-length and
   NuGet lock problems.
-- `MIRAGE_UPDATE_URL` overrides where an installed app looks (a GitHub
+- `MIRAGE_UPDATE_URL`, in debug builds only, overrides where an installed app looks (a GitHub
   repository URL or a local feed folder).
 - The `velopack` crate and `vpk` must be the same version.
 

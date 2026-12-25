@@ -41,6 +41,9 @@ const FLOAT_FORMAT: u16 = 3;
 /// How long activation may take before it is called unsupported.
 const ACTIVATE_WAIT: Duration = Duration::from_secs(5);
 
+/// Between attempts to reopen a capture that was lost.
+const REOPEN: Duration = Duration::from_millis(500);
+
 #[implement(IActivateAudioInterfaceCompletionHandler)]
 struct Completed(mpsc::Sender<()>);
 
@@ -91,11 +94,24 @@ impl Loopback {
                         let only_one_program =
                             mode == PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
                         tracing::info!(only_one_program, "share sound capture started");
-                        pump(&client, &capture, event, &flag);
-                        // SAFETY: the client was started below; the handle is ours.
-                        unsafe {
-                            let _ = client.Stop();
-                            let _ = CloseHandle(event);
+                        let mut open_now = Some((client, capture, event));
+                        while let Some((client, capture, event)) = open_now.take() {
+                            let ended = pump(&capture, event, &flag);
+                            // SAFETY: the client was started below; the handle is ours.
+                            unsafe {
+                                let _ = client.Stop();
+                                let _ = CloseHandle(event);
+                            }
+                            let Err(error) = ended else { break };
+                            tracing::warn!(%error, "share sound capture lost, reopening");
+                            // The audio service may take a moment to come back.
+                            while open_now.is_none() && !flag.load(Ordering::Relaxed) {
+                                std::thread::sleep(REOPEN);
+                                open_now = open(exclude_pid, mode).ok();
+                            }
+                            if open_now.is_some() {
+                                tracing::info!("share sound capture reopened");
+                            }
                         }
                     }
                     Err(error) => {
@@ -236,9 +252,9 @@ fn open(
     Ok((client, capture, event))
 }
 
-/// Moves packets into the shared queue, still stereo, until `stop` is set.
-fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, stop: &AtomicBool) {
-    let _ = client;
+/// Moves packets into the shared queue, still stereo, until `stop` is set or
+/// the device fails (the audio service restarted, for example).
+fn pump(capture: &IAudioCaptureClient, event: HANDLE, stop: &AtomicBool) -> Result<()> {
     let sink = system_audio();
     let mut stereo: Vec<f32> = Vec::with_capacity(4_096);
     // A gap or a break here is heard by the viewers, whatever the network does.
@@ -275,11 +291,11 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
                 let mut data = std::ptr::null_mut::<u8>();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
-                if capture
+                // An empty buffer is a success with no frames.
+                capture
                     .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                    .is_err()
-                    || frames == 0
-                {
+                    .context("reading the shared sound")?;
+                if frames == 0 {
                     break;
                 }
                 max_gap = max_gap.max(last_packet.elapsed());
@@ -307,4 +323,5 @@ fn pump(client: &IAudioClient, capture: &IAudioCaptureClient, event: HANDLE, sto
             }
         }
     }
+    Ok(())
 }

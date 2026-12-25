@@ -268,6 +268,7 @@ impl App {
         }
         if let Some(id) = write_to {
             self.chat_to = super::chat::Target::Person(id);
+            self.section = super::home::Section::Voice;
         }
         if changed {
             self.set_saved_volume(client, volume);

@@ -193,12 +193,16 @@ fn run_session(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 if let Ok(event) = serde_json::from_str::<BridgeEvent>(text.as_str()) {
+                    // Nothing hidden next to the clock shows the meters.
+                    let quiet = matches!(event, BridgeEvent::Audio(_)) && crate::tray::hidden();
                     match route(events, audio, event) {
                         Forward::Sent => {}
                         Forward::Dropped => resync = true,
                         Forward::Gone => return false,
                     }
-                    ctx.request_repaint();
+                    if !quiet {
+                        ctx.request_repaint();
+                    }
                 }
             }
             Ok(Message::Close(_)) => return true,

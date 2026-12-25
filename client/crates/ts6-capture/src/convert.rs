@@ -34,6 +34,8 @@ pub struct Converter {
     input_view: ID3D11VideoProcessorInputView,
     ring: Vec<Slot>,
     next: usize,
+    /// The slot of the newest picture, once there is one.
+    newest: Option<usize>,
 }
 
 impl Converter {
@@ -195,20 +197,36 @@ impl Converter {
                 input_view,
                 ring,
                 next: 0,
+                newest: None,
             })
         }
     }
 
-    /// Copies `frame` (a BGRA texture of the source size on the same device),
-    /// scales and converts it, and returns the NV12 texture holding the result.
-    /// The texture stays valid until `RING` more frames have been converted.
-    pub fn convert(&mut self, frame: &ID3D11Texture2D) -> Result<&ID3D11Texture2D> {
+    /// Copies `frame` (a BGRA texture of the source size on the same device) to
+    /// be converted by [`Self::convert`].
+    pub fn hold(&mut self, frame: &ID3D11Texture2D) {
+        // SAFETY: both textures belong to this device and are alike.
+        unsafe { self.context.CopyResource(&self.input, frame) };
+    }
+
+    /// The picture held last, at its own size.
+    pub fn held(&self) -> &ID3D11Texture2D {
+        &self.input
+    }
+
+    /// The newest converted picture.
+    pub fn newest(&self) -> Option<&ID3D11Texture2D> {
+        self.newest.map(|slot| &self.ring[slot].texture)
+    }
+
+    /// Scales and converts the picture held; it is then the newest one, and
+    /// stays valid until `RING` more have been converted.
+    pub fn convert(&mut self) -> Result<()> {
         let slot = self.next;
         self.next = (self.next + 1) % self.ring.len();
-        // SAFETY: both textures belong to this device; the view reference taken
+        // SAFETY: the textures belong to this device; the view reference taken
         // for the stream is released on every path.
         unsafe {
-            self.context.CopyResource(&self.input, frame);
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: ManuallyDrop::new(Some(self.input_view.clone())),
@@ -223,6 +241,7 @@ impl Converter {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result.context("GPU BGRA to NV12 conversion")?;
         }
-        Ok(&self.ring[slot].texture)
+        self.newest = Some(slot);
+        Ok(())
     }
 }

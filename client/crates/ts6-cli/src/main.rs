@@ -217,19 +217,25 @@ async fn main() -> Result<()> {
                 println!("joining {name} (#{id})");
                 session.join_channel(id).await?;
 
-                // Verify we really moved: the book is authoritative.
+                // Verify we really moved: the book is authoritative, and it only
+                // advances while the connection is polled.
                 let mut moved = false;
-                for _ in 0..25 {
-                    tokio::time::sleep(Duration::from_millis(80)).await;
-                    if let Ok(snapshot) = session.snapshot() {
-                        if snapshot
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    if session.snapshot().is_ok_and(|snapshot| {
+                        snapshot
                             .clients
                             .iter()
                             .any(|c| c.is_self && c.channel_id == id)
-                        {
-                            moved = true;
-                            break;
-                        }
+                    }) {
+                        moved = true;
+                        break;
+                    }
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, session.next_item()).await,
+                        Ok(Some(_))
+                    ) {
+                        break;
                     }
                 }
                 if !moved {

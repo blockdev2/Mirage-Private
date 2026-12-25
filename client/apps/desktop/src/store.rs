@@ -298,6 +298,7 @@ pub struct Data {
     pub favorites: Vec<Favorite>,
     pub history: Vec<HistoryEntry>,
     /// Every server that produced a state snapshot, newest first.
+    #[serde(deserialize_with = "readable")]
     pub saved_servers: Vec<SavedServer>,
     pub audio: AudioSettings,
     /// Playback volume per TeamSpeak user (unique id), 1.0 = 100%.
@@ -325,6 +326,20 @@ pub struct Data {
     pub stream_block_vpn: bool,
     /// Closing the window quits instead of hiding it next to the clock.
     pub quit_on_close: bool,
+}
+
+/// The items of a list that can be read: one saved tree this version cannot
+/// parse must not take the profiles and favorites with it.
+fn readable<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let items = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect())
 }
 
 /// A hand-picked share quality.
@@ -444,7 +459,12 @@ impl Store {
             match parsed {
                 Some(parsed) => data = parsed,
                 // Damaged: set aside. If even that fails, leave it alone.
-                None => unreadable = fs::rename(path, path.with_extension("json.bad")).is_err(),
+                // Each keeps its own name, so a second one does not replace
+                // the copy of the first.
+                None => {
+                    let aside = path.with_extension(format!("{}.bad", now_secs()));
+                    unreadable = fs::rename(path, aside).is_err();
+                }
             }
         }
         let mut store = Self {
@@ -549,7 +569,11 @@ impl Store {
             }
             let json = serde_json::to_string_pretty(&self.data).map_err(io::Error::other)?;
             let temporary = path.with_extension("json.tmp");
-            fs::write(&temporary, json)?;
+            let mut file = fs::File::create(&temporary)?;
+            io::Write::write_all(&mut file, json.as_bytes())?;
+            // Or a power cut could leave the new name on an empty file.
+            file.sync_all()?;
+            drop(file);
             fs::rename(&temporary, &path)
         })();
         self.save_failed = result.is_err();
@@ -1288,7 +1312,11 @@ mod tests {
         fs::write(&path, "{ not json").unwrap();
         let store = Store::open_at(Some(path.clone()));
         assert!(store.data.profiles.is_empty());
-        assert!(path.with_extension("json.bad").exists());
+        let aside = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|e| e == "bad"));
+        assert!(aside, "the damaged file is kept");
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

@@ -4,6 +4,17 @@ Entries describe repository changes. Tagged releases are published as GitHub rel
 
 ## Unreleased
 
+- Stream sound: an adaptive buffer on the viewer reorders, conceals and no longer cuts on every hiccup; the sharer repeats packets while there is loss and keeps picture and sound on one clock.
+- A still screen keeps reaching viewers, including someone who joins while nothing moves.
+- The microphone falls back to the default device when the chosen one is busy, deafen also silences watched streams, and the shared sound recovers if the audio service restarts.
+- Lists such as permission queries are sent correctly, a raised identity level is saved, and a lost connection during a command is no longer swallowed.
+- Files from the settings folder are never sent, received files are marked as downloaded from the internet, and avatars are checked against their hash.
+- Audio settings apply as soon as they change. Files never follow you to another channel or person, replies go to the right conversation, and the saved history of one channel no longer shrinks because another is busy.
+- Removing a server, a ban or a permission asks first; refusals from the server show a notice; dialogs close with Esc.
+- A damaged saved server no longer takes the profiles with it; the tray icon comes back after Explorer restarts.
+
+## 0.2.19
+
 - **New screen share dialog:** what can be shared on the left; a preview of
   the choice, quality, sound and the buttons on the right.
 - The call bar no longer has the "more options" button; settings stay on the

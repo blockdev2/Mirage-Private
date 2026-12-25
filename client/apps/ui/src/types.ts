@@ -12,6 +12,7 @@ export type Device = {
 export type DeviceLists = { inputs: Device[]; outputs: Device[] };
 
 export type ChannelInfo = {
+  has_password?: boolean;
   id: number;
   parent: number;
   name: string;
@@ -99,6 +100,7 @@ export type Command =
       enabled?: boolean;
       tone?: boolean;
       ptt?: string;
+      ptt_required?: boolean;
       input_device?: string;
       output_device?: string;
     }

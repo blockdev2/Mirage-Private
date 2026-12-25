@@ -79,6 +79,16 @@ impl Monitor {
     }
 }
 
+/// Our own "do not hear anything" switch. The server stops sending us voices,
+/// but a stream being watched comes straight from the other person.
+static DEAFENED: AtomicBool = AtomicBool::new(false);
+
+/// Silences the voices and streams played here; notification sounds and the
+/// microphone monitor are still heard.
+pub fn set_deafened(deafened: bool) {
+    DEAFENED.store(deafened, Ordering::Relaxed);
+}
+
 /// Highest per-user volume (400%).
 pub const MAX_PEER_VOLUME: f32 = 4.0;
 
@@ -248,10 +258,14 @@ impl Renderer {
                 }
                 mixer.render_mono(RENDER_CHUNK)
             };
-            self.monitor.mix_into(&mut mono);
             for sink in crate::stream_audio::stream_sinks() {
                 sink.mix_into(&mut mono);
             }
+            if DEAFENED.load(Ordering::Relaxed) {
+                // Still pulled, so nothing old plays when it is turned off.
+                mono.fill(0.0);
+            }
+            self.monitor.mix_into(&mut mono);
             if let Ok(mut cues) = self.cues.try_lock() {
                 let n = mono.len().min(cues.len());
                 for (out, cue) in mono.iter_mut().zip(cues.drain(..n)) {

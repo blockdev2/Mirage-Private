@@ -89,6 +89,12 @@ impl SoundEncoder {
         encoder
             .set_complexity(10)
             .context("setting the stream sound complexity")?;
+        // Each frame leans less on the one before, so a lost packet is heard
+        // for less time. In-band FEC would add nothing: it exists only in the
+        // speech modes of Opus, which music at these bitrates never uses.
+        encoder
+            .set_packet_loss_perc(5)
+            .context("setting the stream sound loss")?;
         Ok(Self {
             encoder,
             buf: [0; MAX_OPUS_FRAME],

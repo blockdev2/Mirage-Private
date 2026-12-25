@@ -56,6 +56,26 @@ pub fn load_or_create(path: &Path) -> Result<Identity> {
     Ok(identity)
 }
 
+/// Replace the stored identity, keeping the old file if anything fails.
+pub fn save(path: &Path, identity: &Identity) -> Result<()> {
+    let json = serde_json::to_string_pretty(identity)?;
+    let temporary = path.with_extension("new");
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).context("creating identity file")?;
+    file.write_all(json.as_bytes())
+        .context("writing identity file")?;
+    file.sync_all().context("syncing identity file")?;
+    drop(file);
+    std::fs::rename(&temporary, path).context("replacing identity file")
+}
+
 /// Restrict the identity file to the current user (POSIX; a no-op on Windows where
 /// the directory must have an appropriate user-only ACL).
 #[cfg(unix)]
@@ -117,6 +137,19 @@ mod tests {
         assert!(
             original == std::fs::read(fixture.identity()).unwrap(),
             "stored identity changed"
+        );
+    }
+
+    #[test]
+    fn a_saved_identity_replaces_the_stored_one() {
+        let fixture = Fixture::new();
+        load_or_create(&fixture.identity()).unwrap();
+        let other = Identity::create();
+        save(&fixture.identity(), &other).unwrap();
+        let loaded = load_or_create(&fixture.identity()).unwrap();
+        assert!(
+            serde_json::to_vec(&loaded).unwrap() == serde_json::to_vec(&other).unwrap(),
+            "identity not saved"
         );
     }
 

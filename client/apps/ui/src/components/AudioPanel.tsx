@@ -19,7 +19,14 @@ export function AudioPanel({ devices, audio, status, send }: Props) {
   // Adopt whatever the bridge reports, so a restart of the UI shows real state.
   useEffect(() => {
     if (audio) {
-      setPtt(audio.ptt_binding ?? "");
+      // A key the bridge could not bind is reported as none: keeping what was
+      // typed stops the next apply from opening the microphone.
+      if (audio.ptt_binding) {
+        setPtt(audio.ptt_binding);
+      }
+      if (audio.capture || audio.playback) {
+        setEnabled(true);
+      }
       setInput(audio.capture ?? "");
       setOutput(audio.playback ?? "");
     }
@@ -37,6 +44,7 @@ export function AudioPanel({ devices, audio, status, send }: Props) {
       enabled,
       tone,
       ptt,
+      ptt_required: ptt.trim() !== "",
       input_device: input,
       output_device: output,
     });

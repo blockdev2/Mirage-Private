@@ -7,8 +7,10 @@
 //! never blocks on the consumer; when the channel is full the unit is dropped
 //! and the next one is forced to be a keyframe so a viewer recovers by itself.
 //!
-//! A frame is delivered when the picture changes, so a perfectly still screen
-//! produces few or no new units until something moves.
+//! A frame is delivered when the picture changes. While it does not, the last
+//! one is encoded again now and then ([`Feed::idle`]): encoders and viewers
+//! both hand a picture on only when the next one comes, and a viewer that
+//! joins or lost something needs one at once.
 
 use crate::config::{fit_size, CaptureConfig, CaptureSource, EncodedUnit};
 use crate::convert::Converter;
@@ -20,6 +22,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows_capture::{
     capture::{CaptureControl, Context, GraphicsCaptureApiHandler},
     frame::Frame,
@@ -48,6 +51,15 @@ fn keep_mta_alive() {
         let _ = unsafe { windows::Win32::System::Com::CoIncrementMTAUsage() };
     });
 }
+
+/// Times a picture is encoded again soon after it, so it gets out of the
+/// encoder and through a viewer that waits for the frame after it.
+const SOON: u32 = 3;
+const SOON_AFTER: Duration = Duration::from_millis(100);
+/// Between repeats after that. A repeat of a still picture is tiny.
+const STILL_EVERY: Duration = Duration::from_secs(1);
+/// How often a capture that is only called for changes looks after the rest.
+const IDLE_TICK: Duration = Duration::from_millis(10);
 
 /// Encoded units waiting for the consumer.
 const QUEUE: usize = 8;
@@ -85,6 +97,14 @@ struct Pipeline {
     _protection: ContextProtection,
 }
 
+/// A picture with the device it lives on.
+struct Kept {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    source: (u32, u32),
+}
+
 /// From a captured texture to encoded units: what both capture methods share.
 struct Feed {
     flags: Flags,
@@ -93,6 +113,13 @@ struct Feed {
     _runtime: MfRuntime,
     started: Instant,
     last: Option<Instant>,
+    /// Repeats since the picture last changed.
+    repeats: u32,
+    /// The converter holds a picture that came before its turn.
+    pending: bool,
+    /// The picture on screen when the pipeline was taken down for a new
+    /// quality: a still screen would not send another.
+    kept: Option<Confined<Kept>>,
 }
 
 impl Feed {
@@ -103,6 +130,9 @@ impl Feed {
             _runtime: MfRuntime::start()?,
             started: Instant::now(),
             last: None,
+            repeats: 0,
+            pending: false,
+            kept: None,
         })
     }
 
@@ -119,9 +149,18 @@ impl Feed {
             // New quality: rebuild the converter and encoder; the stream
             // goes on, starting again on a keyframe with new parameter sets.
             self.flags.config = next;
-            self.pipeline = None;
+            if let Some(Confined(old)) = self.pipeline.take() {
+                self.kept = old.kept().map(Confined);
+            }
         }
         frame_due(self.last, Instant::now(), self.flags.config.fps)
+    }
+
+    /// Notes why the capture ended.
+    fn fail(&self, error: &anyhow::Error) {
+        let mut failure = self.flags.failure.lock().unwrap_or_else(|e| e.into_inner());
+        *failure = Some(format!("{error:#}"));
+        self.flags.stop.store(true, Ordering::Release);
     }
 
     /// The picture is wanted even if nothing on it changed.
@@ -131,13 +170,13 @@ impl Feed {
 
     fn push(
         &mut self,
-        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
-        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
-        texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        texture: &ID3D11Texture2D,
         source: (u32, u32),
     ) -> Result<()> {
         let config = self.flags.config;
-        let now = Instant::now();
+        self.kept = None;
         if self.pipeline.as_ref().is_none_or(|p| p.0.source != source) {
             // First frame, or the monitor changed size: build everything anew.
             self.pipeline = None;
@@ -152,7 +191,61 @@ impl Feed {
                 _protection: protection,
             }));
         }
+        self.hold(texture, source);
+        self.repeats = 0;
+        self.encode()
+    }
+
+    /// Keeps a picture that came before its turn: if nothing changes after
+    /// it, no other call would bring it.
+    fn hold(&mut self, texture: &ID3D11Texture2D, source: (u32, u32)) {
+        if let Some(Confined(pipeline)) = self.pipeline.as_mut() {
+            if pipeline.source == source {
+                pipeline.converter.hold(texture);
+                self.pending = true;
+            }
+        }
+    }
+
+    /// Between changes of the picture: sends what is still due.
+    fn idle(&mut self) -> Result<()> {
+        if !self.due() {
+            return Ok(());
+        }
+        if let Some(Confined(kept)) = self.kept.take() {
+            return self.push(&kept.device, &kept.context, &kept.texture, kept.source);
+        }
+        if self.pipeline.is_none() {
+            return Ok(());
+        }
+        if self.pending {
+            self.repeats = 0;
+            return self.encode();
+        }
+        let quiet = self.last.map_or(Duration::MAX, |at| at.elapsed());
+        let wait = if self.repeats < SOON {
+            SOON_AFTER
+        } else {
+            STILL_EVERY
+        };
+        if quiet < wait && !self.flags.keyframe.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.repeats = self.repeats.saturating_add(1);
+        self.encode()
+    }
+
+    /// Encodes the picture held, or the newest one again.
+    fn encode(&mut self) -> Result<()> {
+        let config = self.flags.config;
+        let now = Instant::now();
         let Some(Confined(pipeline)) = self.pipeline.as_mut() else {
+            return Ok(());
+        };
+        if std::mem::take(&mut self.pending) {
+            pipeline.converter.convert()?;
+        }
+        let Some(nv12) = pipeline.converter.newest().cloned() else {
             return Ok(());
         };
         if self.flags.keyframe.swap(false, Ordering::AcqRel) {
@@ -165,8 +258,7 @@ impl Feed {
             cap => cap.min(config.bitrate_kbps),
         });
         let time = i64::try_from(self.started.elapsed().as_nanos() / 100).unwrap_or(i64::MAX);
-        let nv12 = pipeline.converter.convert(texture)?;
-        let units = pipeline.encoder.encode(nv12, time)?;
+        let units = pipeline.encoder.encode(&nv12, time)?;
         // Pace by capture start, so encoding time does not extend the interval.
         self.last = Some(frame_slot(self.last, now, config.fps));
         for unit in units {
@@ -185,21 +277,76 @@ impl Feed {
     }
 }
 
-/// The Windows Graphics Capture callback.
-struct Handler(Feed);
+impl Pipeline {
+    /// The picture it had last.
+    fn kept(&self) -> Option<Kept> {
+        self.converter.newest()?;
+        let texture = self.converter.held().clone();
+        // SAFETY: plain queries on a live texture.
+        let device = unsafe { texture.GetDevice() }.ok()?;
+        // SAFETY: as above.
+        let context = unsafe { device.GetImmediateContext() }.ok()?;
+        Some(Kept {
+            device,
+            context,
+            texture,
+            source: self.source,
+        })
+    }
+}
+
+/// The Windows Graphics Capture callback. It is called for changes only, so a
+/// thread beside it looks after a still picture; the lock keeps the two apart,
+/// and the device context has multithread protection on.
+struct Handler {
+    feed: Arc<Mutex<Feed>>,
+    idle: Option<JoinHandle<()>>,
+}
+
+impl Drop for Handler {
+    fn drop(&mut self) {
+        // The feed must end here: Media Foundation was started on this thread.
+        let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        feed.flags.stop.store(true, Ordering::Release);
+        drop(feed);
+        if let Some(idle) = self.idle.take() {
+            let _ = idle.join();
+        }
+    }
+}
 
 impl Handler {
     fn frame(&mut self, frame: &mut Frame) -> Result<()> {
-        if !self.0.due() {
+        let mut feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+        let desc = *frame.desc();
+        let size = (desc.Width, desc.Height);
+        if !feed.due() {
+            feed.hold(frame.as_raw_texture(), size);
             return Ok(());
         }
-        let desc = *frame.desc();
-        self.0.push(
+        feed.push(
             frame.device(),
             frame.device_context(),
             frame.as_raw_texture(),
-            (desc.Width, desc.Height),
+            size,
         )
+    }
+}
+
+/// Runs [`Feed::idle`] until the capture stops.
+fn look_after(feed: &Mutex<Feed>) {
+    loop {
+        {
+            let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
+            if feed.flags.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(error) = feed.idle() {
+                feed.fail(&error);
+                return;
+            }
+        }
+        std::thread::sleep(IDLE_TICK);
     }
 }
 
@@ -208,7 +355,16 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = anyhow::Error;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self> {
-        Ok(Self(Feed::new(ctx.flags)?))
+        let feed = Arc::new(Mutex::new(Feed::new(ctx.flags)?));
+        let watched = Arc::clone(&feed);
+        let idle = std::thread::Builder::new()
+            .name("ts6-capture-idle".into())
+            .spawn(move || look_after(&watched))
+            .context("start the still picture thread")?;
+        Ok(Self {
+            feed,
+            idle: Some(idle),
+        })
     }
 
     fn on_frame_arrived(
@@ -216,18 +372,17 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut Frame,
         control: InternalCaptureControl,
     ) -> Result<()> {
-        if self.0.flags.stop.load(Ordering::Acquire) {
+        let stopped = {
+            let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            feed.flags.stop.load(Ordering::Acquire)
+        };
+        if stopped {
             control.stop();
             return Ok(());
         }
         if let Err(error) = self.frame(frame) {
-            let mut failure = self
-                .0
-                .flags
-                .failure
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *failure = Some(format!("{error:#}"));
+            let feed = self.feed.lock().unwrap_or_else(|e| e.into_inner());
+            feed.fail(&error);
             control.stop();
         }
         Ok(())
@@ -315,10 +470,12 @@ fn pump(source: &mut dyn desktop::Grab, feed: &mut Feed) -> Result<()> {
                 feed.push(source.device(), source.context(), &texture, size)?;
             }
             // Nothing changed: the grab already waited a little, or did not.
-            None if started.elapsed() < Duration::from_millis(2) => {
-                std::thread::sleep(Duration::from_millis(4));
+            None => {
+                feed.idle()?;
+                if started.elapsed() < Duration::from_millis(2) {
+                    std::thread::sleep(Duration::from_millis(4));
+                }
             }
-            None => {}
         }
     }
     Ok(())
@@ -480,6 +637,10 @@ impl ScreenCapture {
     }
 
     pub fn is_running(&self) -> bool {
+        // A capture that failed on a still picture has no call left to end it.
+        if self.stop.load(Ordering::Acquire) {
+            return false;
+        }
         match &self.control {
             Some(Running::Graphics(control)) => !control.is_finished(),
             Some(Running::Desktop(thread)) => !thread.is_finished(),
@@ -555,6 +716,60 @@ mod tests {
             }
         }
         assert!(taken <= 2, "{taken} frames in 30 ms");
+    }
+
+    /// Both ways of reading the screen keep sending while nothing moves, and
+    /// answer a request for a keyframe. Shows the capture border for a moment
+    /// where Windows does not let it be hidden.
+    #[test]
+    #[ignore = "needs an interactive desktop and a hardware H.264 encoder"]
+    fn a_still_screen_keeps_sending_and_answers_keyframe_requests() {
+        for graphics in [false, true] {
+            keep_mta_alive();
+            let (sender, units) = sync_channel(QUEUE);
+            let stop = Arc::new(AtomicBool::new(false));
+            let keyframe = Arc::new(AtomicBool::new(true));
+            let failure = Arc::new(Mutex::new(None));
+            let flags = Flags {
+                config: CaptureConfig::default(),
+                next: Arc::default(),
+                units: sender,
+                keyframe: Arc::clone(&keyframe),
+                cap_kbps: Arc::default(),
+                stop: Arc::clone(&stop),
+                failure: Arc::clone(&failure),
+            };
+            let source = CaptureSource::Monitor(None);
+            let running = if graphics {
+                Running::Graphics(launch_wgc(source, flags).unwrap())
+            } else {
+                match launch_desktop(source, flags).unwrap() {
+                    Ok(thread) => Running::Desktop(thread),
+                    Err((_, reason)) => panic!("{reason}"),
+                }
+            };
+            let started = Instant::now();
+            let (mut seen, mut keys, mut asked) = (0, 0, false);
+            while started.elapsed() < Duration::from_secs(5) {
+                if let Ok(unit) = units.recv_timeout(Duration::from_millis(100)) {
+                    seen += 1;
+                    keys += u32::from(unit.keyframe);
+                }
+                if !asked && started.elapsed() > Duration::from_millis(500) {
+                    keyframe.store(true, Ordering::Release);
+                    asked = true;
+                }
+            }
+            stop.store(true, Ordering::Release);
+            match running {
+                Running::Graphics(control) => control.stop().unwrap(),
+                Running::Desktop(thread) => thread.join().unwrap(),
+            }
+            eprintln!("graphics={graphics} units={seen} keyframes={keys}");
+            assert!(failure.lock().unwrap().is_none(), "{failure:?}");
+            assert!(seen >= 6, "{seen} units");
+            assert!(keys >= 2, "{keys} keyframes");
+        }
     }
 
     /// A 60 Hz screen delivers frames a little early or late. The rate must

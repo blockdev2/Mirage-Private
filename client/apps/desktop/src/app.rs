@@ -42,7 +42,7 @@ use home::{Dialog, PendingConnect, Section};
 const MAX_LOG_LINES: usize = 300;
 const MAX_TREE_DEPTH: usize = 16;
 /// How long the connect button stays disabled while waiting for the bridge.
-const CONNECT_WAIT: Duration = Duration::from_secs(15);
+const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 // Layout metrics, all multiples of 4 where it matters.
 const SIDEBAR_WIDTH: f32 = 272.0;
@@ -231,6 +231,8 @@ pub struct App {
     use_other_nickname: bool,
     other_nickname: String,
     password: String,
+    /// The address that password was typed for; it goes to no other.
+    password_address: String,
     save_favorite: bool,
     show_password: bool,
     /// Profile photo textures by profile id, with the photo revision they show.
@@ -275,6 +277,8 @@ pub struct App {
     chat_draft: String,
     /// The message being answered: author and its first line.
     chat_reply: Option<(String, String)>,
+    /// Where that reply goes; choosing another recipient drops the quote.
+    chat_reply_to: ChatTo,
     /// A chat picture opened large: cached file, texture uri, zoom and pan.
     image_viewer: Option<ImageViewer>,
     /// Chat attachments by (channel, server path): fetched once, then shown.
@@ -290,7 +294,14 @@ pub struct App {
     /// The composer's height last frame, to size the history above it.
     composer_height: f32,
     /// Staged files already sent off, uploaded one at a time in order.
-    upload_queue: std::collections::VecDeque<std::path::PathBuf>,
+    /// Files waiting to be sent, each with the channel it was chosen for.
+    upload_queue: std::collections::VecDeque<(u64, std::path::PathBuf)>,
+    /// When the push-to-talk key was last typed, until it is applied.
+    ptt_edited: Option<Instant>,
+    /// When a change that can wait was made, until it is written.
+    save_due: Option<Instant>,
+    /// The window is in the background, so a message on screen is not seen.
+    window_away: bool,
     /// Room chat history and the delivery state of what we sent.
     chat: ChatLog,
     /// Address of the server of the live session (also where its chat is kept).
@@ -423,6 +434,7 @@ impl App {
             selected_favorite,
             use_other_nickname: false,
             other_nickname: String::new(),
+            password_address: String::new(),
             save_favorite: false,
             show_password: false,
             photo_cache: HashMap::new(),
@@ -460,6 +472,7 @@ impl App {
             output_muted: false,
             chat_draft: String::new(),
             chat_reply: None,
+            chat_reply_to: ChatTo::Channel,
             image_viewer: None,
             chat: ChatLog::default(),
             session_address: None,
@@ -472,6 +485,9 @@ impl App {
             staged_previews: HashMap::new(),
             composer_height: 56.0,
             upload_queue: Default::default(),
+            ptt_edited: None,
+            save_due: None,
+            window_away: false,
             logo: None,
             chat_notice: None,
             chat_to: ChatTo::Channel,
@@ -525,6 +541,12 @@ impl App {
                     if state != SocketState::Open {
                         self.bridge_version = None;
                         self.channel_chat = false;
+                    }
+                    if state == SocketState::Closed && self.status.connected {
+                        self.apply_event(BridgeEvent::Status(StatusEvent {
+                            error: Some("connection closed: the local service stopped".into()),
+                            ..StatusEvent::default()
+                        }));
                     }
                 }
                 Incoming::Event(event) => self.apply_event(event),
@@ -627,12 +649,22 @@ impl App {
                     self.media_textures.clear();
                     // No answer will come for these any more, and a waiting
                     // file must not go out on the next server.
-                    self.chat_files
-                        .retain(|_, state| matches!(state, ChatFile::Ready { .. }));
+                    // By channel and path only: the next server may use the same.
+                    self.chat_files.clear();
                     self.file_saves.clear();
                     self.pending_attachments.clear();
                     self.upload_queue.clear();
+                    self.share_picker = None;
+                    self.share_restart = None;
                     self.chat.clear();
+                    self.chat_reply = None;
+                    // Unless we are about to come back, what was being
+                    // written belongs to the server we left.
+                    if self.reconnect.is_none() {
+                        self.chat_draft.clear();
+                        self.staged.clear();
+                        self.staged_previews.clear();
+                    }
                     self.session_address = None;
                     self.chat_notice = None;
                     self.chat_to = ChatTo::Channel;
@@ -727,6 +759,10 @@ impl App {
                 self.sync_volumes();
             }
             BridgeEvent::Log(line) => {
+                // Refusals would otherwise only be seen by who reads the log.
+                if let Some(text) = refusal_text(&line.level, &line.text) {
+                    self.toast(text, true);
+                }
                 self.logs.push(line);
                 if self.logs.len() > MAX_LOG_LINES {
                     let excess = self.logs.len() - MAX_LOG_LINES;
@@ -776,10 +812,12 @@ impl App {
                 };
                 if scope == Scope::Private && !message.from_self {
                     // Say so when it is not the conversation already open.
-                    if let Some(peer) = message
-                        .peer_id
-                        .filter(|p| poke.is_some() || self.chat_to != ChatTo::Person(*p))
-                    {
+                    if let Some(peer) = message.peer_id.filter(|p| {
+                        poke.is_some()
+                            || self.chat_to != ChatTo::Person(*p)
+                            || self.window_away
+                            || self.effective_section() != Section::Voice
+                    }) {
                         self.dm_notice = Some(DmNotice {
                             peer,
                             name: message.sender.clone(),
@@ -852,7 +890,9 @@ impl App {
                 self.file_saves = waiting;
                 for (_, target) in due {
                     let saved = match &state {
-                        ChatFile::Ready { file, .. } => std::fs::copy(file, target).is_ok(),
+                        ChatFile::Ready { file, .. } => {
+                            save_download(file.as_ref(), &target).is_ok()
+                        }
                         _ => false,
                     };
                     self.chat_notice = (!saved).then_some(self.t.chat_file_unsaved);
@@ -1100,8 +1140,31 @@ impl eframe::App for App {
     /// reconnecting or going away must not live there. Nothing may be drawn
     /// here.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.window_away = ctx.input(|i| {
+            let window = i.viewport();
+            !window.focused.unwrap_or(i.focused) || window.minimized == Some(true)
+        });
         self.drain_events();
         self.tray(ctx, frame);
+        if let Some(since) = self.save_due {
+            const BATCH: Duration = Duration::from_secs(3);
+            if since.elapsed() >= BATCH {
+                self.save_due = None;
+                self.store.save();
+            } else {
+                ctx.request_repaint_after(BATCH - since.elapsed());
+            }
+        }
+        // The key is applied once typing stops, not at every letter.
+        if let Some(at) = self.ptt_edited {
+            const SETTLE: Duration = Duration::from_millis(800);
+            if at.elapsed() >= SETTLE {
+                self.ptt_edited = None;
+                self.apply_audio();
+            } else {
+                ctx.request_repaint_after(SETTLE - at.elapsed());
+            }
+        }
         if self.is_connecting() {
             // Re-enables the button when the wait times out.
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1115,6 +1178,11 @@ impl eframe::App for App {
             self.call_channel = channel;
             self.session_started = channel.map(|_| now);
         }
+        // Someone who left has nothing unread for us, on screen or not.
+        if let Some(snapshot) = &self.snapshot {
+            self.dm_unread
+                .retain(|(peer, ..)| snapshot.clients.iter().any(|c| c.id == *peer));
+        }
         self.chat.expire(now);
         if let Some(wait) = self.chat.next_expiry(now) {
             // Marks a message as unconfirmed the moment its wait runs out.
@@ -1122,8 +1190,14 @@ impl eframe::App for App {
         }
         // Uploads go one by one so they post in the order they were added.
         if self.pending_attachments.is_empty() {
-            if let Some(file) = self.upload_queue.pop_front() {
-                self.attach_file(file);
+            if let Some((wanted, file)) = self.upload_queue.pop_front() {
+                if channel == Some(wanted) {
+                    self.attach_file(file);
+                } else {
+                    // Never to another channel, and never without a word.
+                    self.upload_queue.clear();
+                    self.chat_notice = Some(self.t.chat_files_channel_changed);
+                }
             }
         }
         self.update_housekeeping(ctx);
@@ -1583,6 +1657,9 @@ impl App {
         let indent = depth as f32 * 16.0;
         let (rect, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, client.name.as_str())
+        });
         let painter = ui.painter();
         let name_color = if speaking {
             theme::TEXT
@@ -1821,6 +1898,7 @@ impl App {
             });
         if answer {
             self.chat_to = ChatTo::Person(peer);
+            self.section = Section::Voice;
         }
         if answer || dismiss {
             self.dm_notice = None;
@@ -2221,6 +2299,9 @@ impl App {
         let photo = self.client_photo(ui.ctx(), client);
         let speaking = self.is_speaking(client.id);
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, client.name.as_str())
+        });
         self.peer_menu(&response, client);
         let painter = ui.painter();
         let (border, border_width) = if speaking {
@@ -2602,7 +2683,12 @@ impl App {
         }
         ui.add_space(8.0);
         if let Some(notice) = self.chat_notice {
-            ui.label(RichText::new(notice).small().color(theme::DANGER));
+            let ink = if notice == t.chat_attach_sending {
+                theme::TEXT_2
+            } else {
+                theme::DANGER
+            };
+            ui.label(RichText::new(notice).small().color(ink));
         }
         let composer = ui
             .scope(|ui| self.chat_composer(ui, channel_name))
@@ -2696,6 +2782,9 @@ impl App {
         theme::input_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             self.chat_target_row(ui, person_name.as_deref());
+            if self.chat_reply_to != self.chat_to {
+                self.chat_reply = None;
+            }
             if let Some((author, _)) = self.chat_reply.clone() {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2810,12 +2899,23 @@ impl App {
             );
         });
         if submit {
+            let channel = self
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| self.own_channel(snapshot));
+            if !self.staged.is_empty() && self.chat_to != ChatTo::Channel {
+                self.chat_notice = Some(t.chat_files_channel_only);
+                return;
+            }
             // The caption goes first, then the files in the order added.
             if !self.chat_draft.trim().is_empty() {
                 self.submit_chat();
             }
-            self.upload_queue.extend(self.staged.drain(..));
-            self.staged_previews.clear();
+            if let Some(channel) = channel {
+                let files = self.staged.drain(..).map(|file| (channel, file));
+                self.upload_queue.extend(files);
+                self.staged_previews.clear();
+            }
         }
     }
 
@@ -2988,7 +3088,7 @@ impl App {
         }
         match self.chat_file(channel, key.1.clone()) {
             ChatFile::Ready { file, .. } => {
-                if std::fs::copy(&file, &target).is_err() {
+                if save_download(file.as_ref(), &target).is_err() {
                     self.chat_notice = Some(self.t.chat_file_unsaved);
                 }
             }
@@ -3053,7 +3153,9 @@ impl App {
             return;
         };
         if self.store.save_transcripts(&address, self.chat.saved()) {
-            self.store.save();
+            // Written a moment later: a busy chat must not write the whole
+            // file at every message.
+            self.save_due.get_or_insert_with(Instant::now);
         }
     }
 
@@ -3203,7 +3305,7 @@ impl App {
                         } else if !grouped && index > 0 {
                             ui.add_space(12.0);
                         }
-                        self.chat_row(ui, index, entry, grouped, snapshot.as_ref());
+                        self.chat_row(ui, entry, grouped, snapshot.as_ref());
                     }
                 });
             });
@@ -3327,7 +3429,6 @@ impl App {
     fn chat_row(
         &mut self,
         ui: &mut egui::Ui,
-        index: usize,
         entry: &Entry,
         grouped: bool,
         snapshot: Option<&Snapshot>,
@@ -3339,7 +3440,7 @@ impl App {
         let (quote, body) = split_quote(&display);
         // Reserved under the row, filled once we know it is hovered.
         let highlight = ui.painter().add(egui::Shape::Noop);
-        let menu_id = ui.scope_id().with(("chat-row", index));
+        let menu_id = ui.scope_id().with(("chat-row", entry.seq));
         let row_area = ui
             .ctx()
             .data(|d| d.get_temp::<Rect>(menu_id))
@@ -3454,6 +3555,13 @@ impl App {
         let response = row_hit;
         let reply = |app: &mut Self| {
             let line: String = body.lines().next().unwrap_or("").chars().take(80).collect();
+            let target = match (entry.scope, entry.peer) {
+                (Scope::Server, _) => ChatTo::Server,
+                (Scope::Private, Some(peer)) => ChatTo::Person(peer),
+                _ => ChatTo::Channel,
+            };
+            app.chat_to = target;
+            app.chat_reply_to = target;
             app.chat_reply = Some((entry.author.clone(), line));
         };
         let active = ui.rect_contains_pointer(area) || response.context_menu_opened();
@@ -3559,6 +3667,46 @@ fn file_uri(path: &str) -> String {
     format!("file://{slash}{path}")
 }
 
+/// What to tell the person when the server refused something they asked for.
+fn refusal_text(level: &str, line: &str) -> Option<String> {
+    if level != "error" {
+        return None;
+    }
+    [
+        ("join failed", "Não deu para entrar no canal"),
+        ("nickname change failed", "Não deu para mudar o apelido"),
+        ("nickname must have", "Apelido curto ou longo demais"),
+        ("away change failed", "Não deu para mudar a ausência"),
+        (
+            "the away message is limited",
+            "A mensagem de ausência é longa demais",
+        ),
+        ("mute change failed", "O servidor recusou o silenciar"),
+    ]
+    .into_iter()
+    .find_map(|(start, told)| {
+        let rest = line.strip_prefix(start)?;
+        Some(match rest.strip_prefix(": ") {
+            Some(detail) => format!("{told}: {detail}"),
+            None => format!("{told}."),
+        })
+    })
+}
+
+/// Copies a received file to where the person chose, marked as coming from the
+/// internet so Windows treats it like any download.
+fn save_download(file: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::fs::copy(file, target)?;
+    #[cfg(windows)]
+    {
+        let mut mark = target.as_os_str().to_owned();
+        mark.push(":Zone.Identifier");
+        // Not every file system keeps the mark; the file is saved either way.
+        let _ = std::fs::write(mark, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    Ok(())
+}
+
 /// Asks where to save a cached chat picture and copies it there.
 fn save_picture(file: &str) {
     let name = std::path::Path::new(file)
@@ -3566,7 +3714,7 @@ fn save_picture(file: &str) {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "imagem".into());
     if let Some(target) = rfd::FileDialog::new().set_file_name(name).save_file() {
-        let _ = std::fs::copy(file, target);
+        let _ = save_download(file.as_ref(), &target);
     }
 }
 

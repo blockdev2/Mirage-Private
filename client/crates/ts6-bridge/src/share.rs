@@ -92,6 +92,8 @@ pub struct ShareRegistry {
     own: u16,
     /// The share sends the computer's sound in our voice (`audio=1`).
     audio: bool,
+    /// The video bitrate announced with the stream.
+    kbps: u32,
     phase: Phase,
     /// Remote candidates applied so far, by viewer.
     viewers: HashMap<u16, usize>,
@@ -154,6 +156,9 @@ impl ShareRegistry {
         }
         self.own = own;
         self.audio = audio;
+        self.kbps = quality
+            .apply(ts6_capture::CaptureConfig::default())
+            .bitrate_kbps;
         self.phase = Phase::Capturing { since: now };
         vec![
             Action::Worker(ShareCommand::Start { source, quality }),
@@ -182,12 +187,7 @@ impl ShareRegistry {
                     vec![
                         ("name", STREAM_NAME.to_owned()),
                         ("type", "2".to_owned()),
-                        (
-                            "bitrate",
-                            ts6_capture::CaptureConfig::default()
-                                .bitrate_kbps
-                                .to_string(),
-                        ),
+                        ("bitrate", self.kbps.to_string()),
                         ("accessibility", "1".to_owned()),
                         ("mode", "1".to_owned()),
                         ("viewer_limit", "0".to_owned()),

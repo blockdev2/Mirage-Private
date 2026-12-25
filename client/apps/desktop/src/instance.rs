@@ -193,8 +193,8 @@ pub fn focus_existing() {
 mod windows {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+        ShowWindow, SW_RESTORE, SW_SHOW,
     };
 
     struct Search {
@@ -209,7 +209,8 @@ mod windows {
         let mut pid = 0u32;
         // SAFETY: `window` is a handle the system just handed to this callback.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        if pid == search.pid && (unsafe { IsWindowVisible(window) } != 0 || is_main(window)) {
+        // Not just any visible one: a popped out stream is a window too.
+        if pid == search.pid && is_main(window) {
             search.found = window;
             return 0;
         }

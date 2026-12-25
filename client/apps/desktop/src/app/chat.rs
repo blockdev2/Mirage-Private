@@ -17,8 +17,11 @@ use crate::store::SavedMessage;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(20);
 /// An echo this long after sending still counts as the echo of that message.
 const ECHO_WINDOW: Duration = Duration::from_secs(30);
-/// Oldest messages are dropped beyond this many.
+/// Oldest messages of a conversation are dropped beyond this many. Per
+/// conversation, so a busy one does not empty the saved history of another.
 const MAX_ENTRIES: usize = 500;
+/// The same for all conversations together.
+const MAX_TOTAL: usize = 4_000;
 /// TeamSpeak refuses text messages longer than this many bytes.
 pub const MAX_MESSAGE_BYTES: usize = 1024;
 
@@ -26,9 +29,6 @@ pub const MAX_MESSAGE_BYTES: usize = 1024;
 pub type Clock = (u8, u8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// The bridge's correlated chat contract forwards channel messages only; server
-// and private scopes are kept for a future direct-message view.
-#[allow(dead_code)]
 pub enum Scope {
     /// Everyone in a channel.
     Channel,
@@ -91,6 +91,8 @@ pub struct Entry {
     request: Option<String>,
     /// Loaded from the copy kept on disk, not received in this session.
     pub restored: bool,
+    /// Which message this is, for as long as the program runs.
+    pub seq: u64,
 }
 
 impl Entry {
@@ -149,6 +151,7 @@ pub struct Kept {
 #[derive(Default)]
 pub struct ChatLog {
     entries: VecDeque<Entry>,
+    next_seq: u64,
 }
 
 impl ChatLog {
@@ -217,6 +220,7 @@ impl ChatLog {
                 echoed: false,
                 request: None,
                 restored: true,
+                seq: 0,
             });
         }
     }
@@ -280,6 +284,7 @@ impl ChatLog {
             echoed: false,
             request: None,
             restored: false,
+            seq: 0,
         });
     }
 
@@ -337,6 +342,7 @@ impl ChatLog {
             echoed: false,
             request: Some(request),
             restored: false,
+            seq: 0,
         });
     }
 
@@ -398,8 +404,15 @@ impl ChatLog {
         shown
     }
 
-    fn push(&mut self, entry: Entry) {
-        if self.entries.len() >= MAX_ENTRIES {
+    fn push(&mut self, mut entry: Entry) {
+        self.next_seq += 1;
+        entry.seq = self.next_seq;
+        let same = |e: &Entry| e.scope == entry.scope && e.channel == entry.channel;
+        if self.entries.iter().filter(|e| same(e)).count() >= MAX_ENTRIES {
+            if let Some(oldest) = self.entries.iter().position(same) {
+                self.entries.remove(oldest);
+            }
+        } else if self.entries.len() >= MAX_TOTAL {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);

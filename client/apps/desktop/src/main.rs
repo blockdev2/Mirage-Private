@@ -34,7 +34,13 @@ fn main() -> eframe::Result {
             instance::focus_existing();
             return Ok(());
         }
-        instance::Outcome::TooMany => return Ok(()),
+        instance::Outcome::TooMany => {
+            rfd::MessageDialog::new()
+                .set_title("Mirage")
+                .set_description("Já há janelas demais do Mirage abertas. Feche uma delas.")
+                .show();
+            return Ok(());
+        }
     };
     log_crashes();
     let options = eframe::NativeOptions {

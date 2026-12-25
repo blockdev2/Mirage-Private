@@ -293,6 +293,7 @@ pub enum Command {
     },
     /// A server administration operation; `args` is a JSON object.
     Admin {
+        session_id: String,
         request_id: String,
         action: &'static str,
         #[serde(flatten)]
@@ -387,6 +388,7 @@ mod tests {
     #[test]
     fn admin_commands_and_results_match_the_bridge_wire() {
         let command = serde_json::to_value(Command::Admin {
+            session_id: "s1".into(),
             request_id: "adm0".into(),
             action: "kick",
             args: serde_json::json!({ "client": 3, "reason": "x", "from_server": true }),
@@ -395,7 +397,7 @@ mod tests {
         assert_eq!(
             command,
             serde_json::json!({
-                "op": "admin", "request_id": "adm0", "action": "kick",
+                "op": "admin", "session_id": "s1", "request_id": "adm0", "action": "kick",
                 "client": 3, "reason": "x", "from_server": true
             })
         );

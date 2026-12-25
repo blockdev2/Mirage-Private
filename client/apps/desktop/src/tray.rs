@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 /// The egui window's handle, set once the icon exists.
 static MAIN: AtomicIsize = AtomicIsize::new(0);
+static HIDDEN: AtomicBool = AtomicBool::new(false);
 /// "Fechar Mirage" was picked: let the next close through.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// "Procurar atualizações" was picked; the app opens that page and looks.
@@ -61,6 +62,11 @@ pub fn hide() -> bool {
     cfg!(windows)
 }
 
+/// Whether the window is hidden next to the clock.
+pub fn hidden() -> bool {
+    HIDDEN.load(Ordering::Relaxed)
+}
+
 /// Takes the icon away; otherwise it lingers until the mouse passes over it.
 pub fn remove() {
     #[cfg(windows)]
@@ -69,7 +75,7 @@ pub fn remove() {
 
 #[cfg(windows)]
 mod win {
-    use super::{Labels, CHECK_UPDATES, CONTEXT, ICON_WINDOW, MAIN, QUITTING};
+    use super::{Labels, CHECK_UPDATES, CONTEXT, HIDDEN, ICON_WINDOW, MAIN, QUITTING};
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -79,10 +85,11 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DispatchMessageW, GetCursorPos, GetMessageW, IsIconic, LoadIconW, LoadImageW, PostMessageW,
-        RegisterClassW, SetForegroundWindow, SetMenuItemInfoW, ShowWindow, TrackPopupMenu,
-        TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, MENUITEMINFOW,
-        MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, SW_HIDE, SW_RESTORE, SW_SHOW,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetMenuItemInfoW, ShowWindow,
+        TrackPopupMenu, TranslateMessage, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE,
+        MENUITEMINFOW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, SW_HIDE, SW_RESTORE,
+        SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_RBUTTONUP,
+        WNDCLASSW,
     };
 
     const CALLBACK: u32 = WM_APP + 1;
@@ -91,6 +98,14 @@ mod win {
     const UPDATES: usize = 3;
     const TITLE: usize = 4;
 
+    /// The message Explorer broadcasts when the taskbar is rebuilt (it
+    /// restarted, or crashed): every icon has to be added again.
+    static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    thread_local! {
+        /// The icon as added by this thread.
+        static ICON: std::cell::Cell<Option<NOTIFYICONDATAW>> =
+            const { std::cell::Cell::new(None) };
+    }
     static MENU: std::sync::OnceLock<Labels> = std::sync::OnceLock::new();
     /// The app's icon beside the menu's title (an HBITMAP; 0 without one).
     static BADGE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -100,6 +115,7 @@ mod win {
     }
 
     pub fn show(window: isize, visible: bool) {
+        HIDDEN.store(!visible, Ordering::Relaxed);
         let window = window as HWND;
         // SAFETY: `window` is the egui window, alive while the app runs.
         unsafe {
@@ -124,6 +140,12 @@ mod win {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+            if let Some(data) = ICON.get() {
+                // SAFETY: the struct describes the icon this thread added.
+                unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+            }
+        }
         if msg != CALLBACK {
             // SAFETY: default handling for a window this thread owns.
             return unsafe { DefWindowProcW(window, msg, wparam, lparam) };
@@ -294,8 +316,9 @@ mod win {
         dark_menus();
         BADGE.store(badge(), Ordering::SeqCst);
         let class = wide("MirageTray");
-        // SAFETY: standard Win32 setup for a message-only window owned by this
-        // thread; every pointer passed lives for the call.
+        // SAFETY: standard Win32 setup for a window never shown, owned by this
+        // thread; every pointer passed lives for the call. Top-level, because
+        // message-only windows get no broadcasts.
         unsafe {
             let module = GetModuleHandleW(std::ptr::null());
             let wc = WNDCLASSW {
@@ -314,7 +337,7 @@ mod win {
                 0,
                 0,
                 0,
-                HWND_MESSAGE,
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 module,
                 std::ptr::null(),
@@ -337,6 +360,9 @@ mod win {
             for (slot, unit) in data.szTip.iter_mut().zip("Mirage".encode_utf16()) {
                 *slot = unit;
             }
+            let name = wide("TaskbarCreated");
+            TASKBAR_CREATED.store(RegisterWindowMessageW(name.as_ptr()), Ordering::Relaxed);
+            ICON.set(Some(data));
             Shell_NotifyIconW(NIM_ADD, &data);
             ICON_WINDOW.store(window as isize, Ordering::SeqCst);
             let mut msg: MSG = std::mem::zeroed();

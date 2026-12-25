@@ -634,9 +634,19 @@ impl App {
         let transmitting = self.audio.as_ref().is_some_and(|a| a.transmitting);
         let mut changed_live = false;
         let mut refresh = false;
-        let mut apply = false;
+        let mut ptt_typed = false;
         let problem = self.playback_problem();
+        // A key the voice engine could not take leaves the microphone closed.
+        let ptt_unbound = self.in_session()
+            && self.ptt_edited.is_none()
+            && self.audio.as_ref().is_some_and(|a| a.ptt_binding.is_none());
         let audio = &mut self.store.data.audio;
+        let before = (
+            audio.enabled,
+            audio.input_device.clone(),
+            audio.output_device.clone(),
+            audio.mode,
+        );
 
         group(ui, t.group_devices, |ui| {
             setting_row(ui, t.enable_audio, None, |ui| {
@@ -668,9 +678,6 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if theme::button(ui, t.apply_audio, None, Tone::Primary, 150.0).clicked() {
-                    apply = true;
-                }
                 if theme::button(ui, t.refresh_devices, None, Tone::Secondary, 200.0).clicked() {
                     refresh = true;
                 }
@@ -709,13 +716,18 @@ impl App {
                     TransmitMode::PushToTalk => {
                         sub_heading(ui, t.ptt_key);
                         theme::input_frame().show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut audio.ptt)
-                                    .hint_text("F13")
-                                    .frame(Frame::NONE)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            ptt_typed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut audio.ptt)
+                                        .hint_text("F13")
+                                        .frame(Frame::NONE)
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed();
                         });
+                        if ptt_unbound && audio.enabled {
+                            ui.label(RichText::new(t.ptt_unbound).small().color(theme::WARNING));
+                        }
                         ui.add_space(4.0);
                         ui.label(RichText::new(t.ptt_hint).small().color(theme::TEXT_3));
                     }
@@ -737,10 +749,20 @@ impl App {
             });
         });
 
+        let switched = before
+            != (
+                audio.enabled,
+                audio.input_device.clone(),
+                audio.output_device.clone(),
+                audio.mode,
+            );
         if refresh {
             self.send(Command::Devices);
         }
-        if changed_live || apply {
+        if ptt_typed {
+            self.ptt_edited = Some(std::time::Instant::now());
+        }
+        if changed_live || switched {
             self.apply_audio();
         }
     }

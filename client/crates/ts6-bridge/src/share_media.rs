@@ -36,8 +36,8 @@ const VPN_AFTER: Duration = Duration::from_secs(4);
 const UNIT_QUEUE: usize = 8;
 /// Room for every viewer's offer, answer, candidates and removal at once.
 const COMMAND_QUEUE: usize = MAX_VIEWERS * (MAX_REMOTE_CANDIDATES + 3) + 4;
-/// Fallback sample length before two units give a real one.
-const DEFAULT_SAMPLE: Duration = Duration::from_millis(33);
+/// The picture keeps this much of a weak path whatever the sound takes.
+const MIN_PICTURE_KBPS: u32 = 250;
 /// How often captured sound is encoded and sent (frames are 20 ms each).
 const SOUND_TICK: Duration = Duration::from_millis(10);
 /// Stream sound bitrate when the share does not choose one.
@@ -332,7 +332,8 @@ async fn run(
     // The newest keyframe, so a viewer that joins a still screen (which
     // produces no new units) has a picture at once.
     let mut last_keyframe: Option<Vec<u8>> = None;
-    let mut last_time: Option<i64> = None;
+    // Capture time of the newest unit, and when it came: the capture's clock.
+    let mut clock: Option<(i64, Instant)> = None;
     // What went out in the last 5 s (samples, bytes, failed sends), logged so
     // a viewer that sees no picture can be told apart from one never sent to.
     let (mut sent, mut sent_bytes, mut send_errors) = (0u32, 0usize, 0u32);
@@ -440,7 +441,7 @@ async fn run(
             pumped = next_unit(&mut source) => {
                 match pumped {
                     Some(Pumped::Unit(unit)) => {
-                        let duration = sample_duration(&mut last_time, unit.time_100ns);
+                        clock = Some((unit.time_100ns, Instant::now()));
                         if unit.keyframe {
                             last_keyframe = Some(unit.data.clone());
                         }
@@ -452,27 +453,13 @@ async fn run(
                                 entry.need_key = false;
                             }
                             // A failed send is a lost packet, not a reason to stop.
-                            match entry.publisher.send_sample(unit.data.clone(), duration).await {
+                            match entry.publisher.send_frame(unit.data.clone(), unit.time_100ns).await {
                                 Ok(()) => {
                                     sent += 1;
                                     sent_bytes += unit.data.len();
                                 }
                                 Err(_) => send_errors += 1,
                             }
-                        }
-                        if stats_at.elapsed() >= Duration::from_secs(5) {
-                            let connected = viewers.values().filter(|v| v.connected).count();
-                            if sent + send_errors > 0 || connected > 0 {
-                                let target_kbps = path_kbps(&viewers);
-                                let sound_sent = sound.sent.swap(0, Ordering::Relaxed);
-                                let sound_errors = sound.errors.swap(0, Ordering::Relaxed);
-                                tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, ?target_kbps, "screen share, last 5 s");
-                                for (id, entry) in viewers.iter().filter(|(_, v)| v.connected) {
-                                    let path = entry.publisher.path_summary().await;
-                                    tracing::info!(viewer = id, feedback = entry.publisher.feedback_packets(), ?path, "screen share path");
-                                }
-                            }
-                            (sent, sent_bytes, send_errors, stats_at) = (0, 0, 0, Instant::now());
                         }
                     }
                     Some(Pumped::Ended) | None => {
@@ -484,9 +471,28 @@ async fn run(
                 }
             }
             _ = tick.tick() => {
+                // Here and not with the picture: a still screen sends none.
+                if stats_at.elapsed() >= Duration::from_secs(5) {
+                    let connected = viewers.values().filter(|v| v.connected).count();
+                    if sent + send_errors > 0 || connected > 0 {
+                        let target_kbps = path_kbps(&viewers);
+                        let sound_sent = sound.sent.swap(0, Ordering::Relaxed);
+                        let sound_errors = sound.errors.swap(0, Ordering::Relaxed);
+                        tracing::info!(connected, sent, sent_bytes, send_errors, sound_sent, sound_errors, ?target_kbps, "screen share, last 5 s");
+                        for (id, entry) in viewers.iter().filter(|(_, v)| v.connected) {
+                            let path = entry.publisher.path_summary().await;
+                            tracing::info!(viewer = id, feedback = entry.publisher.feedback_packets(), lost = entry.publisher.lost_packets(), ?path, "screen share path");
+                        }
+                    }
+                    (sent, sent_bytes, send_errors, stats_at) = (0, 0, 0, Instant::now());
+                }
                 // The slowest viewer's path sets the one encoder's rate.
                 if let Some(source) = &source {
-                    let cap = path_kbps(&viewers).filter(|&k| k < ceiling_kbps).unwrap_or(0);
+                    // The sound goes on the same path, so its part comes off.
+                    let sound_kbps = SOUND_KBPS.load(Ordering::Relaxed);
+                    let cap = path_kbps(&viewers)
+                        .filter(|&k| k < ceiling_kbps)
+                        .map_or(0, |k| k.saturating_sub(sound_kbps).max(MIN_PICTURE_KBPS));
                     source.bitrate_cap.store(cap, Ordering::Relaxed);
                     // A viewer that lost frames asks for a new picture (PLI/FIR).
                     // Every viewer gets that keyframe; it is one unit.
@@ -515,8 +521,11 @@ async fn run(
                                 source.keyframe.store(true, Ordering::Release);
                             }
                             // The newest picture now; live units follow from the next keyframe.
-                            if let Some(frame) = &last_keyframe {
-                                let _ = entry.publisher.send_sample(frame.clone(), DEFAULT_SAMPLE).await;
+                            // It may be old: it counts as captured now.
+                            if let (Some(frame), Some((time, at))) = (&last_keyframe, clock) {
+                                let since = at.elapsed().as_nanos() / 100;
+                                let now = time.saturating_add(i64::try_from(since).unwrap_or(0));
+                                let _ = entry.publisher.send_frame(frame.clone(), now).await;
                             }
                             if events.send(ShareEvent::ViewerConnected { viewer: id }).await.is_err() {
                                 break 'outer;
@@ -606,19 +615,6 @@ async fn add_viewer(
 
 fn bps(kbps: u32) -> i32 {
     i32::try_from(kbps.clamp(MIN_SOUND_KBPS, MAX_SOUND_KBPS) * 1000).unwrap_or(128_000)
-}
-
-/// Length of the sample that ends at `time_100ns`, from the previous unit.
-fn sample_duration(last: &mut Option<i64>, time_100ns: i64) -> Duration {
-    let duration = match *last {
-        Some(previous) if time_100ns > previous => {
-            let nanos = u64::try_from(time_100ns - previous).unwrap_or(0) * 100;
-            Duration::from_nanos(nanos).clamp(Duration::from_millis(1), Duration::from_secs(1))
-        }
-        _ => DEFAULT_SAMPLE,
-    };
-    *last = Some(time_100ns);
-    duration
 }
 
 /// Monitor capture with a hardware H.264 encoder; the capture lives on its
@@ -790,22 +786,6 @@ mod tests {
             .await
             .expect("event in time")
             .expect("worker alive")
-    }
-
-    #[test]
-    fn sample_durations_follow_the_capture_clock_within_bounds() {
-        let mut last = None;
-        assert_eq!(sample_duration(&mut last, 0), DEFAULT_SAMPLE);
-        assert_eq!(
-            sample_duration(&mut last, 400_000),
-            Duration::from_millis(40)
-        );
-        // A repeated or backwards timestamp falls back; a long stall is capped.
-        assert_eq!(sample_duration(&mut last, 400_000), DEFAULT_SAMPLE);
-        assert_eq!(
-            sample_duration(&mut last, 400_000 + 600_000_000),
-            Duration::from_secs(1)
-        );
     }
 
     #[test]
@@ -1015,7 +995,7 @@ mod tests {
         eprintln!("sound packets {packets}, longest gap {gap:?}");
         // Alone this is 200 packets and under 50 ms. The rest is room for a
         // machine busy with other tests, still short of a keyframe's cut.
-        assert!(packets >= 150, "only {packets} of 200 sound packets came");
+        assert!(packets >= 180, "only {packets} of 200 sound packets came");
         assert!(gap < Duration::from_millis(180), "silent for {gap:?}");
         remote.close().await;
     }

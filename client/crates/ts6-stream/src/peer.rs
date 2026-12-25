@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
@@ -374,6 +375,23 @@ struct ReportingEstimator {
     target_bps: Arc<AtomicU64>,
     /// Packets the viewer has reported on: zero means no feedback arrives.
     reported: Arc<AtomicU64>,
+    loss: Arc<Loss>,
+}
+
+/// Packets the viewer reported as lost, and when it last did.
+#[derive(Default)]
+struct Loss {
+    packets: AtomicU64,
+    last: Mutex<Option<Instant>>,
+}
+
+impl Loss {
+    fn recent(&self, now: Instant) -> bool {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| now.saturating_duration_since(at) < LOSSY_FOR)
+    }
 }
 
 impl ReportingEstimator {
@@ -388,6 +406,11 @@ impl BandwidthEstimator for ReportingEstimator {
     fn on_reports(&mut self, now: Instant, reports: &[PacketReport]) {
         self.reported
             .fetch_add(reports.len() as u64, Ordering::Relaxed);
+        let lost = reports.iter().filter(|r| !r.arrived).count() as u64;
+        if lost > 0 {
+            self.loss.packets.fetch_add(lost, Ordering::Relaxed);
+            *self.loss.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         self.inner.on_reports(now, reports);
         self.publish();
     }
@@ -408,6 +431,8 @@ impl BandwidthEstimator for ReportingEstimator {
     }
 }
 
+/// A path that lost a packet is treated as lossy for this long.
+const LOSSY_FOR: Duration = Duration::from_secs(15);
 /// Bounds of the send-rate estimate, in kbit/s.
 const MIN_TARGET_KBPS: f64 = 300.0;
 /// What the path may carry, over what the picture may use: room for the sound,
@@ -462,33 +487,127 @@ async fn connect(
     Ok(Arc::new(connection))
 }
 
+/// Samples in one 20 ms frame of sound.
+const SOUND_FRAME: u32 = 960;
+/// Sound that pauses for longer than this moves its clock on with real time.
+const SOUND_PAUSE: Duration = Duration::from_millis(200);
+
+/// Numbers the sound packets of one viewer.
+struct SoundClock {
+    sequence: u16,
+    timestamp: u32,
+    /// When the last frame went out.
+    last: Option<Instant>,
+    /// The frame before, sent once more on a path that loses packets.
+    previous: Option<rtc::rtp::Packet>,
+}
+
+impl SoundClock {
+    fn packet(
+        &mut self,
+        now: Instant,
+        ssrc: u32,
+        payload_type: PayloadType,
+        opus: Vec<u8>,
+    ) -> rtc::rtp::Packet {
+        // A pause in the sound is a pause in its clock too: without this the
+        // sound would seem ever earlier than the picture it belongs to.
+        let away = self
+            .last
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
+        let paused = away > SOUND_PAUSE;
+        if paused {
+            let frames = (away.as_millis() / 20).saturating_sub(1) as u32;
+            self.timestamp = self
+                .timestamp
+                .wrapping_add(frames.wrapping_mul(SOUND_FRAME));
+        }
+        let packet = rtc::rtp::Packet {
+            header: rtc::rtp::Header {
+                version: 2,
+                // The first packet after silence.
+                marker: paused,
+                payload_type,
+                sequence_number: self.sequence,
+                timestamp: self.timestamp,
+                ssrc,
+                ..Default::default()
+            },
+            payload: opus.into(),
+        };
+        self.sequence = self.sequence.wrapping_add(1);
+        self.timestamp = self.timestamp.wrapping_add(SOUND_FRAME);
+        packet
+    }
+}
+
 /// The sound of one viewer's stream.
 #[derive(Clone)]
 pub struct SoundTrack {
-    track: Arc<TrackLocalStaticSample>,
+    track: Arc<TrackLocalStaticRTP>,
     ssrc: u32,
     /// What the viewer's answer agreed on; `None` until then, or without sound.
     payload_type: Arc<Mutex<Option<PayloadType>>>,
+    clock: Arc<Mutex<SoundClock>>,
+    loss: Arc<Loss>,
 }
 
 impl SoundTrack {
     /// Sends one 20 ms Opus frame. Without a viewer answer, or when the viewer
     /// declined sound, it is dropped.
+    ///
+    /// Sound has no retransmission: while the viewer reports losses, every
+    /// frame goes out a second time with the next one. The copy is the same
+    /// packet, which a receiver that has the first one ignores.
     pub async fn send(&self, opus: Vec<u8>) -> Result<()> {
         let payload_type = *self.payload_type.lock().unwrap_or_else(|e| e.into_inner());
         let Some(payload_type) = payload_type else {
             return Ok(());
         };
-        self.track
-            .sample_writer(self.ssrc, payload_type)
-            .write_sample(&Sample {
-                data: opus.into(),
-                duration: Duration::from_millis(20),
-                ..Sample::new(Instant::now())
-            })
-            .await
-            .map_err(|_| anyhow!("cannot send the sound"))
+        let now = Instant::now();
+        let (packet, again) = {
+            let mut clock = self.clock.lock().unwrap_or_else(|e| e.into_inner());
+            let packet = clock.packet(now, self.ssrc, payload_type, opus);
+            let previous = clock.previous.replace(packet.clone());
+            (packet, previous.filter(|_| self.loss.recent(now)))
+        };
+        let sent = self.track.write_rtp(packet).await;
+        if let Some(again) = again {
+            let _ = self.track.write_rtp(again).await;
+        }
+        sent.map_err(|_| anyhow!("cannot send the sound"))
     }
+}
+
+/// The picture's place on the 90 kHz clock of its track, from capture times.
+#[derive(Default)]
+struct PictureClock {
+    /// Capture time of the first frame, and the ticks sent since.
+    start: Option<(i64, u64)>,
+}
+
+impl PictureClock {
+    /// Ticks from the previous frame to one captured at `time_100ns`: counted
+    /// from the first frame, so rounding never adds up. Always at least one,
+    /// as each frame needs a timestamp of its own.
+    fn advance(&mut self, time_100ns: i64) -> u64 {
+        let Some((first, sent)) = &mut self.start else {
+            self.start = Some((time_100ns, 0));
+            return 0;
+        };
+        let since = u64::try_from(time_100ns.saturating_sub(*first)).unwrap_or(0);
+        let ticks = (since.saturating_mul(9) / 1_000).max(*sent + 1);
+        let step = ticks - *sent;
+        *sent = ticks;
+        step
+    }
+}
+
+/// A duration the track turns into exactly `ticks` of its 90 kHz clock.
+fn ticks_90khz(ticks: u64) -> Duration {
+    // Half a tick more, as the track rounds down.
+    Duration::from_nanos((ticks * 2 + 1) * 1_000_000_000 / 180_000)
 }
 
 /// Sends one stream, picture and sound, to one viewer. TS6 streams are peer to
@@ -497,6 +616,7 @@ pub struct Publisher {
     connection: Arc<dyn PeerConnection>,
     track: Arc<TrackLocalStaticSample>,
     ssrc: u32,
+    picture: tokio::sync::Mutex<PictureClock>,
     /// The stream's sound, Opus stereo. The official client sends a share's
     /// sound on this track and plays it from there.
     sound: SoundTrack,
@@ -534,6 +654,7 @@ impl Publisher {
     async fn build(bind: IpAddr, ceiling_kbps: Option<u32>) -> Result<Self> {
         let target_bps = Arc::new(AtomicU64::new(0));
         let reported = Arc::new(AtomicU64::new(0));
+        let loss = Arc::new(Loss::default());
         let estimator = ceiling_kbps.map(|ceiling| {
             let ceiling = f64::from(ceiling.max(300)) * 1000.0;
             target_bps.store(ceiling as u64, Ordering::Relaxed);
@@ -541,6 +662,7 @@ impl Publisher {
                 inner: Gcc::new(ceiling, MIN_TARGET_KBPS * 1000.0, ceiling),
                 target_bps: Arc::clone(&target_bps),
                 reported: Arc::clone(&reported),
+                loss: Arc::clone(&loss),
             }
         });
         let mut media = MediaEngine::default();
@@ -619,26 +741,20 @@ impl Publisher {
         // section in the same stream. Nothing goes out on it unless the share
         // sends the computer's sound.
         let audio_ssrc = rand_ssrc();
-        let audio = Arc::new(
-            TrackLocalStaticSample::new(
-                Instant::now(),
-                MediaStreamTrack::new(
-                    "mirage-stream".to_owned(),
-                    "mirage-audio".to_owned(),
-                    "mirage-audio".to_owned(),
-                    RtpCodecKind::Audio,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(audio_ssrc),
-                            ..Default::default()
-                        },
-                        codec: opus().rtp_codec,
-                        ..Default::default()
-                    }],
-                ),
-            )
-            .map_err(|_| anyhow!("cannot create the audio track"))?,
-        );
+        let audio = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "mirage-stream".to_owned(),
+            "mirage-audio".to_owned(),
+            "mirage-audio".to_owned(),
+            RtpCodecKind::Audio,
+            vec![RTCRtpEncodingParameters {
+                rtp_coding_parameters: RTCRtpCodingParameters {
+                    ssrc: Some(audio_ssrc),
+                    ..Default::default()
+                },
+                codec: opus().rtp_codec,
+                ..Default::default()
+            }],
+        )));
         connection
             .add_track(Arc::clone(&audio) as Arc<dyn TrackLocal>)
             .await
@@ -658,7 +774,16 @@ impl Publisher {
                 track: audio,
                 ssrc: audio_ssrc,
                 payload_type: Arc::default(),
+                clock: Arc::new(Mutex::new(SoundClock {
+                    // Any start will do, as long as streams differ.
+                    sequence: (rand_ssrc() >> 8) as u16,
+                    timestamp: rand_ssrc(),
+                    last: None,
+                    previous: None,
+                })),
+                loss,
             },
+            picture: tokio::sync::Mutex::default(),
             payload_type: Mutex::new(None),
             remote: Remote::default(),
             signal_tx,
@@ -676,6 +801,11 @@ impl Publisher {
     /// without congestion control, or when the viewer sends no feedback.
     pub fn feedback_packets(&self) -> u64 {
         self.reported.load(Ordering::Relaxed)
+    }
+
+    /// Packets the viewer reported as lost so far.
+    pub fn lost_packets(&self) -> u64 {
+        self.sound.loss.packets.load(Ordering::Relaxed)
     }
 
     /// The path media takes, for the log: candidate kinds, address families,
@@ -866,12 +996,33 @@ impl Publisher {
         self.connected.load(Ordering::Acquire)
     }
 
-    /// Sends one encoded access unit (Annex-B H.264).
+    /// Sends one encoded access unit (Annex-B H.264) captured at `time_100ns`,
+    /// on any clock that only moves forward.
+    ///
+    /// The viewer lines the picture up with the sound by these times. The
+    /// track counts a sample's length after its own timestamp, but how long a
+    /// picture stays is only known when the next one comes; so the clock is
+    /// moved first, with an empty sample that sends nothing.
+    pub async fn send_frame(&self, annex_b: Vec<u8>, time_100ns: i64) -> Result<()> {
+        let mut clock = self.picture.lock().await;
+        self.negotiated()?;
+        let step = clock.advance(time_100ns);
+        if step > 0 {
+            self.send_sample(Vec::new(), ticks_90khz(step)).await?;
+        }
+        self.send_sample(annex_b, Duration::ZERO).await
+    }
+
+    fn negotiated(&self) -> Result<PayloadType> {
+        self.payload_type
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| anyhow!("the viewer has not answered yet"))
+    }
+
+    /// Sends one encoded access unit (Annex-B H.264) that lasts `duration`.
     pub async fn send_sample(&self, annex_b: Vec<u8>, duration: Duration) -> Result<()> {
-        let Some(payload_type) = *self.payload_type.lock().unwrap_or_else(|e| e.into_inner())
-        else {
-            bail!("the viewer has not answered yet");
-        };
+        let payload_type = self.negotiated()?;
         self.track
             .sample_writer(self.ssrc, payload_type)
             .write_sample(&Sample {
@@ -1009,6 +1160,7 @@ mod rate_tests {
             inner: Gcc::new(6_000_000.0, 300_000.0, 6_000_000.0),
             target_bps: Arc::clone(&target_bps),
             reported: Arc::default(),
+            loss: Arc::default(),
         };
         estimator.publish();
         assert_eq!(estimator.target_bitrate(), 9_000_000.0);
@@ -1024,6 +1176,53 @@ mod rate_tests {
         assert_eq!(kept, format!("v=0\r\n{lan}a=end-of-candidates\r\n"));
         assert_eq!(taken.len(), 1);
         assert!(taken[0].starts_with("candidate:2 "));
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_clock_follows_the_capture_without_drifting() {
+        let mut clock = PictureClock::default();
+        assert_eq!(clock.advance(5_000), 0);
+        // 60 fps for an hour, then a still screen for a minute.
+        let mut total = 0;
+        for frame in 1..=216_000i64 {
+            total += clock.advance(5_000 + frame * 10_000_000 / 60);
+        }
+        assert_eq!(total, 3_600 * 90_000);
+        assert_eq!(clock.advance(5_000 + 3_660 * 10_000_000), 60 * 90_000);
+        // The same or an earlier time still gives a new timestamp.
+        assert_eq!(clock.advance(0), 1);
+        for ticks in [1u64, 1_500, 3_003, 90_000 * 60] {
+            let samples = (ticks_90khz(ticks).as_secs_f64() * 90_000.0) as u32;
+            assert_eq!(u64::from(samples), ticks);
+        }
+    }
+
+    #[test]
+    fn a_pause_in_the_sound_moves_its_clock() {
+        let mut clock = SoundClock {
+            sequence: u16::MAX,
+            timestamp: 0,
+            last: None,
+            previous: None,
+        };
+        let start = Instant::now();
+        let mut at = |ms: u64| {
+            let packet = clock.packet(start + Duration::from_millis(ms), 1, 111, vec![0]);
+            (
+                packet.header.sequence_number,
+                packet.header.timestamp,
+                packet.header.marker,
+            )
+        };
+        assert_eq!(at(0), (u16::MAX, 0, false));
+        assert_eq!(at(35), (0, 960, false), "a late turn is not a pause");
+        assert_eq!(at(1_035), (1, 960 * 51, true));
+        assert_eq!(at(1_055), (2, 960 * 52, false));
     }
 }
 

@@ -40,6 +40,8 @@ pub(super) enum Tab {
 
 /// The open picker dialog.
 pub(super) struct Picker {
+    /// When the screens and windows were last listed.
+    listed_at: std::time::Instant,
     tab: Tab,
     monitors: Vec<Choice>,
     windows: Vec<Choice>,
@@ -335,6 +337,7 @@ impl Picker {
             windows,
             selected: current.or(primary),
             previews: Previews::default(),
+            listed_at: std::time::Instant::now(),
         }
     }
 
@@ -755,8 +758,8 @@ fn source_card(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn card_width(columns: usize) -> f32 {
-    (PICKER_WIDTH - CARD_GAP * (columns as f32 - 1.0)) / columns as f32
+fn card_width(available: f32, columns: usize) -> f32 {
+    (available - CARD_GAP * (columns as f32 - 1.0)) / columns as f32
 }
 
 /// The cards of the open tab, scrolling inside a fixed height. A click selects;
@@ -767,7 +770,7 @@ fn source_grid(ui: &mut egui::Ui, t: &Strings, picker: &mut Picker, height: f32)
         Tab::Screens => SCREEN_COLUMNS,
         Tab::Windows => WINDOW_COLUMNS,
     };
-    let width = card_width(columns);
+    let width = card_width(ui.available_width().min(PICKER_WIDTH), columns);
     egui::ScrollArea::vertical()
         .id_salt(columns)
         .min_scrolled_height(height)
@@ -834,13 +837,13 @@ impl App {
                 } else if self.sharing.take().is_some() {
                     // Stopped by us clears the state first; reaching here with
                     // a share still on means the server or a disconnect ended it.
-                    self.chat_notice = Some(t.share_ended);
+                    self.toast(t.share_ended, false);
                 }
             }
             "failed" => {
                 self.sharing = None;
                 self.share_restart = None;
-                self.chat_notice = Some(failure_text(t, update.reason.as_deref()));
+                self.toast(failure_text(t, update.reason.as_deref()), true);
             }
             _ => {}
         }
@@ -1055,11 +1058,21 @@ impl App {
         let Some(picker) = self.share_picker.as_mut() else {
             return;
         };
+        // Windows open and close while the dialog is up.
+        const RELIST: std::time::Duration = std::time::Duration::from_secs(3);
+        if picker.listed_at.elapsed() >= RELIST {
+            (picker.monitors, picker.windows) = list_sources(t);
+            picker.listed_at = std::time::Instant::now();
+        }
+        ctx.request_repaint_after(RELIST);
         let sources: Vec<Source> = picker.shown().iter().map(|c| c.source).collect();
         picker.previews.refresh(ctx, sources);
         // Both tabs share one height, so switching does not move the dialog.
         // 40 is the frame's margin above and below.
         let height = (ctx.content_rect().height() - WINDOW_MARGIN - 40.0).min(PICKER_HEIGHT);
+        let width = PICKER_WIDTH
+            .min(ctx.content_rect().width() - PICKER_SIDE_WIDTH - 120.0)
+            .max(320.0);
         let mut close = false;
         let mut start = None;
         let modal = egui::Modal::new(egui::Id::unique("share-picker"))
@@ -1072,11 +1085,11 @@ impl App {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 16.0;
                     ui.allocate_ui_with_layout(
-                        vec2(PICKER_WIDTH, height),
+                        vec2(width, height),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
-                            ui.set_min_size(vec2(PICKER_WIDTH, height));
-                            ui.set_max_width(PICKER_WIDTH);
+                            ui.set_min_size(vec2(width, height));
+                            ui.set_max_width(width);
                             let top = ui.cursor().top();
                             ui.label(
                                 egui::RichText::new(t.share_screen)
@@ -1220,6 +1233,13 @@ impl App {
         if modal.should_close() {
             close = true;
         }
+        // Enter starts what is selected, unless a number is being typed.
+        if start.is_none()
+            && ctx.memory(|m| m.focused()).is_none()
+            && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            start = picker.start_source();
+        }
         if let Some(source) = start {
             if let Some(picker) = self.share_picker.take() {
                 self.share_source_title = picker
@@ -1249,6 +1269,7 @@ mod tests {
     fn sharing_requires_a_source_in_the_current_tab() {
         let source = super::Source::Monitor(0);
         let mut picker = super::Picker {
+            listed_at: std::time::Instant::now(),
             tab: super::Tab::Screens,
             monitors: vec![super::Choice {
                 source,

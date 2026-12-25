@@ -318,6 +318,23 @@ fn open_stream(
     Ok(stream)
 }
 
+/// Whether the device can be opened now: another program may hold it for
+/// itself. Nothing is read from it.
+fn opens(device: &cpal::Device) -> bool {
+    let Ok(supported) = device.default_input_config() else {
+        return false;
+    };
+    device
+        .build_input_stream_raw(
+            supported.config(),
+            supported.sample_format(),
+            |_: &cpal::Data, _: &cpal::InputCallbackInfo| {},
+            |_| {},
+            None,
+        )
+        .is_ok()
+}
+
 /// Keeps the microphone alive: when the device disappears (even for a few
 /// milliseconds, as with a flaky USB cable) the stream is dropped and reopened
 /// until it works, instead of staying dead until the app restarts. Runs until
@@ -337,6 +354,8 @@ fn supervise(
     let mut seen_at = Instant::now();
     let mut checked_at = Instant::now();
     let (mut logged_at, mut logged_beat) = (Instant::now(), 0);
+    // One warning per outage, not one per attempt.
+    let mut warned = false;
     while !stop.load(Ordering::Relaxed) {
         if logged_at.elapsed() >= Duration::from_secs(10) {
             let now = beat.load(Ordering::Relaxed);
@@ -352,14 +371,14 @@ fn supervise(
             if now != seen {
                 (seen, seen_at) = (now, Instant::now());
             }
-            // On a fallback device, switch back as soon as the chosen one returns.
+            // On a fallback device, switch back as soon as the chosen one opens.
             let back = wanted.is_some()
                 && wanted.as_deref() != Some(name.as_str())
                 && checked_at.elapsed() > Duration::from_secs(1)
                 && {
                     checked_at = Instant::now();
                     pick_input(wanted.clone())
-                        .is_some_and(|d| &crate::devices::device_name(&d) != name)
+                        .is_some_and(|d| &crate::devices::device_name(&d) != name && opens(&d))
                 };
             if lost.load(Ordering::Relaxed) || seen_at.elapsed() > STALL || back {
                 tracing::warn!("microphone interrupted, reopening");
@@ -371,20 +390,31 @@ fn supervise(
         }
         if open.is_none() {
             lost.store(false, Ordering::Relaxed);
-            let device = first.take().or_else(|| pick_input(wanted.clone()));
-            match device {
-                Some(device) => match open_stream(&device, processor, &lost, &beat) {
-                    Ok(stream) => {
-                        let name = crate::devices::device_name(&device);
-                        tracing::info!(device = %name, "capture started");
-                        (seen, seen_at) = (beat.load(Ordering::Relaxed), Instant::now());
-                        open = Some((stream, name));
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot open the capture stream, retrying")
-                    }
-                },
-                None => tracing::warn!("no input device, retrying"),
+            let try_open = |device: Option<cpal::Device>| {
+                let device = device.ok_or_else(|| anyhow!("no input device"))?;
+                let stream = open_stream(&device, processor, &lost, &beat)?;
+                Ok::<_, anyhow::Error>((stream, crate::devices::device_name(&device)))
+            };
+            let chosen = first.take().or_else(|| pick_input(wanted.clone()));
+            // Another program may hold the chosen microphone for itself; the
+            // default one is better than silence until it lets go.
+            let result = try_open(chosen).or_else(|error| {
+                wanted.as_ref().ok_or(error)?;
+                try_open(pick_input(None))
+            });
+            match result {
+                Ok((stream, name)) => {
+                    tracing::info!(device = %name, "capture started");
+                    (seen, seen_at) = (beat.load(Ordering::Relaxed), Instant::now());
+                    checked_at = Instant::now();
+                    warned = false;
+                    open = Some((stream, name));
+                }
+                Err(error) if !warned => {
+                    warned = true;
+                    tracing::warn!(%error, "cannot open the capture stream, retrying");
+                }
+                Err(_) => {}
             }
             if open.is_none() {
                 std::thread::sleep(RETRY);

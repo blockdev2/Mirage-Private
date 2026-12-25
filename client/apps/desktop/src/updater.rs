@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 /// Public releases of Mirage.
 pub const DEFAULT_SOURCE: &str = "https://github.com/pomishi/Mirage-Private";
-/// Overrides [`DEFAULT_SOURCE`]: a repository URL or a folder holding a release.
+/// Overrides [`DEFAULT_SOURCE`] in debug builds: a repository URL or a folder
+/// holding a release.
 pub const SOURCE_ENV: &str = "MIRAGE_UPDATE_URL";
 
 /// From start-up (or from turning automatic updates on) to the first look.
@@ -95,7 +96,12 @@ impl Updater {
     /// The updater for this copy of the app. `notify` is called whenever the
     /// state changes, so the window can repaint.
     pub fn start(notify: impl Fn() + Send + Sync + 'static) -> Self {
-        let source = std::env::var(SOURCE_ENV).unwrap_or_else(|_| DEFAULT_SOURCE.to_string());
+        // Debug builds only: in a release, whoever sets the variable would
+        // choose what this program installs.
+        let source = std::env::var(SOURCE_ENV)
+            .ok()
+            .filter(|_| cfg!(debug_assertions))
+            .unwrap_or_else(|| DEFAULT_SOURCE.to_string());
         #[cfg(debug_assertions)]
         if let Ok(mode) = std::env::var("MIRAGE_DEV_UPDATE") {
             // Debug builds only: a scripted updater to look at every state.

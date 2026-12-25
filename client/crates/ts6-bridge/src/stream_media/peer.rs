@@ -663,61 +663,54 @@ impl PeerConnectionEventHandler for Viewer {
 
 /// Decodes the stream's Opus track and hands it to playback.
 async fn play_audio(track: Arc<dyn TrackRemote>, output: Output) {
-    use ts6_audio::stream_audio::{stream_audio, StreamDecoder};
-    let Ok(mut decoder) = StreamDecoder::new() else {
+    use ts6_audio::stream_audio::{stream_audio, StreamReceiver};
+    let Ok(mut receiver) = StreamReceiver::new() else {
         return;
     };
     let sink = stream_audio(output.slot);
-    let mut last: Option<u16> = None;
-    let (mut packets, mut concealed, mut since) = (0u32, 0u32, Instant::now());
-    let (mut late, mut max_gap, mut arrived) = (0u32, std::time::Duration::ZERO, Instant::now());
-    while let Some(event) = track.poll().await {
-        let packet = match event {
-            TrackRemoteEvent::OnRtpPacket(packet) => packet,
-            TrackRemoteEvent::OnEnded => break,
-            _ => continue,
+    let mut hidden = false;
+    let (mut packets, mut since) = (0u32, Instant::now());
+    let (mut max_gap, mut arrived) = (Duration::ZERO, Instant::now());
+    loop {
+        // The wait is short so that a missing packet does not hold back the
+        // ones that came after it when nothing else arrives.
+        let packet = match tokio::time::timeout(Duration::from_millis(20), track.poll()).await {
+            Ok(Some(TrackRemoteEvent::OnRtpPacket(packet))) => packet,
+            Ok(None | Some(TrackRemoteEvent::OnEnded)) => break,
+            Ok(Some(_)) => continue,
+            Err(_) => {
+                receiver.release(sink);
+                continue;
+            }
         };
         max_gap = max_gap.max(arrived.elapsed());
         arrived = Instant::now();
         if !output.visible.load(Ordering::Relaxed) {
             // Hidden: silent, and no concealment for the gap when shown again.
-            last = None;
+            if !std::mem::replace(&mut hidden, true) {
+                receiver.reset();
+                sink.clear();
+            }
             continue;
         }
-        let seq = packet.header.sequence_number;
-        // Skip late or duplicate packets; conceal a short gap (up to 3 packets).
-        if let Some(previous) = last {
-            let step = seq.wrapping_sub(previous);
-            if step == 0 || step > 0x8000 {
-                late += 1;
-                continue;
-            }
-            for _ in 1..step.min(4) {
-                if let Ok(pcm) = decoder.decode(None) {
-                    sink.push(pcm);
-                    concealed += 1;
-                }
-            }
-        }
-        last = Some(seq);
+        hidden = false;
         packets += 1;
-        if let Ok(pcm) = decoder.decode(Some(&packet.payload)) {
-            sink.push(pcm);
-        }
+        receiver.receive(packet.header.sequence_number, &packet.payload, sink);
         if since.elapsed() >= Duration::from_secs(5) {
-            let (underruns, dropped, queued) = sink.take_stats();
+            let (underruns, dropped, queued, target) = sink.take_stats();
             tracing::info!(
                 packets,
-                concealed,
-                late,
+                concealed = std::mem::take(&mut receiver.concealed),
+                late = std::mem::take(&mut receiver.late),
+                reordered = std::mem::take(&mut receiver.reordered),
                 max_gap_ms = max_gap.as_millis() as u64,
                 underruns,
                 dropped,
                 queued,
+                target,
                 "stream audio, last 5 s"
             );
-            (packets, concealed, since) = (0, 0, Instant::now());
-            (late, max_gap) = (0, std::time::Duration::ZERO);
+            (packets, max_gap, since) = (0, Duration::ZERO, Instant::now());
         }
     }
     sink.clear();
